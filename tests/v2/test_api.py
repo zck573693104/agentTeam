@@ -3,15 +3,16 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
 
 from agentteam.v2.api.router import build_v2_router
-from agentteam.v2.domain.worker import WorkerDef
-from tests.v2.conftest import FakeLLM, wait_ticket_terminal
+from agentteam.v2.domain import events as ev
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_sdk import FakeSDK
+from tests.v2.conftest import wait_ticket_terminal
 
 
-def _make_client(make_v2, llm_by_model=None):
-    v2 = make_v2(llm_by_model)
+def _make_client(make_v2, llm_by_model=None, fake_dsh=None):
+    v2 = make_v2(llm_by_model, fake_dsh=fake_dsh)
     app = FastAPI()
     app.include_router(build_v2_router(v2), prefix="/api/v2")
     return TestClient(app), v2
@@ -51,9 +52,9 @@ def test_workers_crud(make_v2):
 
 
 def test_request_and_ticket_flow(make_v2):
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="完成了")])
-    client, v2 = _make_client(make_v2, {"qwen-max": llm})
+    fake = FakeSDK()
+    fake.set_script(fk.say("完成了"))
+    client, v2 = _make_client(make_v2, fake_dsh=fake)
     client.post("/api/v2/workers", json={"name": "coder"})
     resp = client.post("/api/v2/requests", json={"text": "干活", "worker_name": "coder"})
     assert resp.status_code == 200
@@ -61,20 +62,25 @@ def test_request_and_ticket_flow(make_v2):
     assert body["action"] == "dispatch"
     ticket_id = body["ticket_id"]
     t = wait_ticket_terminal(v2, ticket_id)
+    assert t.status.value == "done" and t.result == "完成了"
     # 看板过滤
     running = client.get("/api/v2/tickets", params={"status": t.status.value}).json()
     assert any(x["id"] == ticket_id for x in running)
     # 详情带 sessions
     detail = client.get(f"/api/v2/tickets/{ticket_id}").json()
     assert detail["status"] == "done"
+    assert detail["result"] == "完成了"
     assert len(detail["sessions"]) == 1
-    # transcript
+    # transcript:dsh 会话的投影 = 角色卡 → 工单任务 → 模型回复
     msgs = client.get(f"/api/v2/tickets/{ticket_id}/messages").json()
+    assert [m["role"] for m in msgs] == ["system", "user", "assistant"]
     assert msgs[-1]["content"] == "完成了"
     # 事件 REST 通道
     events = client.get(f"/api/v2/tickets/{ticket_id}/events").json()
     assert events[0]["type"] == "ticket_created"
     assert any(e["type"] == "ticket_status_changed" for e in events)
+    started = next(e for e in events if e["type"] == ev.SESSION_STARTED)
+    assert started["payload"] == {"worker": "coder", "resumed": False, "runtime": "dsh"}
 
 
 def test_request_validation(make_v2):
@@ -87,14 +93,14 @@ def test_request_validation(make_v2):
 
 
 def test_cancel_pending_only(make_v2):
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="done")])
-    client, v2 = _make_client(make_v2, {"qwen-max": llm})
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    client, v2 = _make_client(make_v2, fake_dsh=fake)
     client.post("/api/v2/workers", json={"name": "coder"})
     resp = client.post("/api/v2/requests", json={"text": "x", "worker_name": "coder"})
     ticket_id = resp.json()["ticket_id"]
     # done 后取消 → 409
-    wait_ticket_terminal(v2, ticket_id)
+    assert wait_ticket_terminal(v2, ticket_id).status.value == "done"
     assert client.post(f"/api/v2/tickets/{ticket_id}/cancel").status_code == 409
     # 404
     assert client.post("/api/v2/tickets/nope/cancel").status_code == 404

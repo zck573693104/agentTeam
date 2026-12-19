@@ -1,16 +1,42 @@
-"""P2 测试:Thread/Trigger 聚合 / Subscription 追问直通 / Outbox 可靠出站。"""
+"""P2 测试:Thread/Trigger 聚合 / Subscription 追问直通 / Outbox 可靠出站。
+
+执行层是 dsh(假 SDK 脚本化):追问不再在「迭代边界」注入,而是本轮结束后作为
+新的一轮投递给同一个 dsh 会话(脚本游标接着往下走)。
+"""
 from __future__ import annotations
 
+import threading
 import time
-
-from langchain_core.messages import AIMessage
 
 from agentteam.v2.domain import events as ev
 from agentteam.v2.domain.events import TicketStatus
 from agentteam.v2.domain.worker import WorkerDef
 from agentteam.v2.notify.outbox import OutboxWorker, format_message
 from agentteam.v2.storage.outbox import OutboxRepo
-from tests.v2.conftest import FakeLLM, wait_ticket_terminal
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_sdk import FakeSDK
+from tests.v2.conftest import wait_ticket_terminal
+
+
+def _wait_runtime(fake: FakeSDK, timeout: float = 10.0):
+    """等工单的 dsh runtime 起来(runtime 只在工单 running 之后创建)。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if fake.harnesses:
+            return fake.harnesses[0]
+        time.sleep(0.02)
+    raise TimeoutError("runtime not started")
+
+
+def _wait_status(v2, ticket_id: str, status: TicketStatus, timeout: float = 10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        t = v2.ticket_repo.get(ticket_id)
+        if t and t.status == status:
+            return t
+        time.sleep(0.05)
+    t = v2.ticket_repo.get(ticket_id)
+    raise TimeoutError(f"ticket {ticket_id} not {status.value}, now {t.status if t else None}")
 
 
 def test_inbound_aggregates_thread(make_v2):
@@ -26,55 +52,105 @@ def test_inbound_aggregates_thread(make_v2):
 
 
 def test_thread_ticket_subscription_binding(make_v2):
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="done")])
-    v2 = make_v2({"qwen-max": llm})
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    v2 = make_v2(fake_dsh=fake)
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     thread = v2.thread_repo.get_or_create("feishu", "chat-1")
     resp = v2.scheduler.submit_request("x", worker_name="coder", thread_id=thread["id"])
     tid = resp["ticket_id"]
-    wait_ticket_terminal(v2, tid)
+    t = wait_ticket_terminal(v2, tid)
+    assert t.status == TicketStatus.DONE and t.result == "done"
     # dsh: Ticket↔Thread 绑定后,同线程消息可 fan-out
-    assert thread["id"] in [t["id"] for t in v2.subscription_repo.threads_for_ticket(tid)]
+    assert thread["id"] in [th["id"] for th in v2.subscription_repo.threads_for_ticket(tid)]
     assert tid in v2.subscription_repo.tickets_for_thread(thread["id"])
 
 
-def test_follow_up_injected_next_iteration(make_v2, tmp_path):
-    """运行中追问:下一迭代边界注入,只入不回(worker 回复仍走正常链)。"""
-    llm = FakeLLM()
-    llm.set_invoke_responses([
-        AIMessage(content="", tool_calls=[{
-            "name": "write_file", "args": {"path": "a.txt", "content": "1"}, "id": "c1",
-        }]),
-        AIMessage(content="完成"),
-    ])
-    v2 = make_v2({"qwen-max": llm})
+def test_follow_up_delivered_as_next_turn(make_v2):
+    """运行中追问:只入不回——本轮结束后作为新的一轮投递,worker 回复仍走正常链。"""
+    gate = threading.Event()
+    fake = FakeSDK()
+    fake.set_script(fk.call(lambda s: gate.wait(10)), fk.say("first"), fk.say("second"))
+    v2 = make_v2(fake_dsh=fake)
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     resp = v2.scheduler.submit_request("写 a.txt", worker_name="coder")
     tid = resp["ticket_id"]
-    # 与第一轮执行竞态:立即投追问;无论如何都要被消费(本轮或下轮)
+    # runtime 已起 = 工单 running,且首轮卡在闸门上 → 此时投追问必然是「运行中」
+    _wait_runtime(fake)
     r = v2.scheduler.deliver_follow_up(tid, "顺便加上版权头", by="boss")
-    assert r["ok"] is True
+    assert r == {"ok": True, "state": "running"}  # 只入不回:不带回 worker 的回答
+    gate.set()
     t = wait_ticket_terminal(v2, tid)
     assert t.status == TicketStatus.DONE
+    assert t.result == "second"  # 追问那一轮的回复成为工单结果
     msgs = v2.message_repo.list_for_session(
         v2.session_repo.list_for_ticket(tid)[-1]["id"]
     )
-    # 追问要么已被下一迭代消费(transcript),要么仍在收件箱(竞态下首轮即完成)
-    injected = [m for m in msgs if "【追问·boss】" in m["content"]]
-    leftover = v2.scheduler._follow_ups.get(tid, [])
-    assert injected or leftover  # 消费或待消费,二者必有其一
+    # 追问在首轮回复之后才进入 transcript(不再有迭代边界注入)
+    roles = [m["role"] for m in msgs]
+    assert roles == ["system", "user", "assistant", "user", "assistant"]
+    injected = [m for m in msgs if m["role"] == "user" and "【追问·boss】" in m["content"]]
+    assert injected[0]["content"] == "【追问·boss】顺便加上版权头"
+    assert v2.scheduler._follow_ups.get(tid, []) == []  # 已消费,收件箱清空
     events = [e for e in v2.event_repo.list_after(tid) if e["type"] == ev.FOLLOW_UP_DELIVERED]
     assert len(events) == 1  # 入站即确认(回执)
+    assert events[0]["actor"] == "boss"
+    assert events[0]["payload"]["state"] == "running"
+    assert events[0]["payload"]["text"] == "顺便加上版权头"
+    # 同一个 dsh 进程跑完两轮(追问不开新 runtime)
+    assert len(fake.harnesses) == 1
+
+
+def test_follow_up_queue_cleared_when_ticket_cancelled(make_v2):
+    """撤权后积压的追问没人消费了:队列随工单一并清掉,不在内存里留到进程结束。"""
+    gate = threading.Event()
+    fake = FakeSDK()
+    fake.set_script(fk.call(lambda s: gate.wait(10)), fk.say("never"))
+    v2 = make_v2(fake_dsh=fake)
+    v2.worker_repo.upsert(WorkerDef(name="coder"))
+    resp = v2.scheduler.submit_request("x", worker_name="coder")
+    tid = resp["ticket_id"]
+    _wait_runtime(fake)
+    v2.scheduler.deliver_follow_up(tid, "来不及了", by="boss")
+    assert tid in v2.scheduler._follow_ups
+    assert v2.scheduler.cancel(tid, by="boss")
+    assert tid not in v2.scheduler._follow_ups
+    gate.set()
+    assert wait_ticket_terminal(v2, tid).status == TicketStatus.CANCELLED
+    assert tid not in v2.scheduler._follow_ups
+
+
+def test_follow_up_while_waiting_human_delivered_after_decision(make_v2):
+    """等人期间投的追问:人工决定 → 恢复轮跑完 → 追问作为再一轮投递。"""
+    fake = FakeSDK()
+    fake.set_script(fk.ask("继续?", ("是", "否")), fk.say("resumed"), fk.say("follow-up"))
+    v2 = make_v2(fake_dsh=fake)
+    v2.worker_repo.upsert(WorkerDef(name="coder"))
+    resp = v2.scheduler.submit_request("x", worker_name="coder")
+    tid = resp["ticket_id"]
+    _wait_status(v2, tid, TicketStatus.WAITING_HUMAN)
+    att = [a for a in v2.attention_repo.list_by_status("pending") if a["ticket_id"] == tid][0]
+    r = v2.scheduler.deliver_follow_up(tid, "顺便加个测试", by="boss")
+    assert r == {"ok": True, "state": "waiting_human"}
+    v2.scheduler.resume_attention(att["id"], decision="answer", decided_by="boss", answer="是")
+    t = wait_ticket_terminal(v2, tid)
+    assert t.status == TicketStatus.DONE
+    assert t.result == "follow-up"
+    users = [m["content"] for m in v2.message_repo.list_for_session(att["session_id"])
+             if m["role"] == "user"]
+    # 顺序:任务 → 人工回答(恢复轮)→ 追问(再一轮)
+    assert users[0].startswith("【工单任务】")
+    assert users[1] == "【人工回答】是"
+    assert users[2] == "【追问·boss】顺便加个测试"
 
 
 def test_follow_up_terminal_ticket_409(make_v2):
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="done")])
-    v2 = make_v2({"qwen-max": llm})
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    v2 = make_v2(fake_dsh=fake)
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     resp = v2.scheduler.submit_request("x", worker_name="coder")
-    wait_ticket_terminal(v2, resp["ticket_id"])
+    assert wait_ticket_terminal(v2, resp["ticket_id"]).status == TicketStatus.DONE
     import pytest
     with pytest.raises(RuntimeError, match="不自动复活"):
         v2.scheduler.deliver_follow_up(resp["ticket_id"], "再改改")
@@ -127,15 +203,15 @@ def test_outbox_success_and_serial(make_v2):
 
 def test_scheduler_enqueues_notify_on_terminal(make_v2):
     """关键事件进 outbox(先存后发);未配 webhook 时零影响。"""
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="done")])
-    v2 = make_v2({"qwen-max": llm})
-    # 默认未配 webhook:outbox_repo 未注入 → 无通知
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    v2 = make_v2(fake_dsh=fake)
+    # 默认未配 webhook:scheduler 不持有 outbox → 无通知
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     resp = v2.scheduler.submit_request("x", worker_name="coder")
-    wait_ticket_terminal(v2, resp["ticket_id"])
-    if v2.outbox_repo is not None:
-        assert v2.outbox_repo.list_for_ticket(resp["ticket_id"]) == []
+    tid = resp["ticket_id"]
+    assert wait_ticket_terminal(v2, tid).result == "done"
+    assert v2.outbox_repo.list_for_ticket(tid) == []
 
 
 def test_format_message_budget():

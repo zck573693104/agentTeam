@@ -1,4 +1,4 @@
-"""FastAPI app 工厂(v2 内核:dsh 式 Ticket/Router/Worker Session)。"""
+"""FastAPI app 工厂(v2 内核:Ticket/Router + dsh 执行层)。"""
 from __future__ import annotations
 
 import os
@@ -11,9 +11,9 @@ from starlette.staticfiles import StaticFiles
 
 from agentteam.config import get_settings
 from agentteam.logging_config import get_logger, init_logging
-from agentteam.tools.registry import ToolRegistry
 from agentteam.v2.api.deps import create_v2_components
 from agentteam.v2.api.router import build_v2_router
+from agentteam.v2.kernel.dsh import Judge, RuntimeFactory
 
 logger = get_logger("api.server")
 
@@ -24,22 +24,29 @@ _DEFAULT_WEB_DIST = Path(__file__).resolve().parent.parent.parent / "web" / "dis
 
 def create_app(
     db_path: str | None = None,
-    model_provider=None,
-    tool_registry: ToolRegistry | None = None,
+    judge: Judge | None = None,
+    aux_judge: Judge | None = None,
+    runtime_factory: RuntimeFactory | None = None,
     skills_dir: Path | None = None,
     web_dist: Path | None | object = _DEFAULT,
     log_level: str | None = None,
 ) -> FastAPI:
-    """构建 v2 应用:Ticket/Attention/Thread/Source 全套 API + SSE + SPA 静态托管。"""
+    """构建 v2 应用:Ticket/Attention/Thread/Source 全套 API + SSE + SPA 静态托管。
+
+    runtime_factory / judge / aux_judge:执行层与研判的注入点(测试传假 SDK 驱动的
+    RuntimeFactory 和假 Judge)。
+    """
     settings = get_settings()
     init_logging(level=log_level or settings.log_level)
     if db_path is None:
         db_path = settings.db_path
     logger.info("starting AgentTeam v2, db_path=%s", db_path)
 
+    # 随包技能目录:启动时补进技能库(只补缺)。未配置 = 当前目录下的 skills/
     if skills_dir is None:
         _skills_env = os.environ.get("AGENTTEAM_SKILLS_DIR", "")
-        skills_dir = Path(_skills_env) if _skills_env else None
+        skills_dir = (Path(_skills_env) if _skills_env
+                      else (Path("skills") if Path("skills").is_dir() else None))
 
     # P4 记忆库目录:显式 off 关闭;空 = db 同目录 memory/
     _memory_env = os.environ.get("AGENTTEAM_V2_MEMORY_DIR", settings.v2_memory_dir)
@@ -48,14 +55,30 @@ def create_app(
         else (None if _memory_env.lower() == "off" else Path(_memory_env))
     )
 
+    # dsh 运行时主目录:显式配置,否则 db 同目录 dsh_home/
+    _dsh_env = settings.dsh_home
+    dsh_home = Path(_dsh_env) if _dsh_env else Path(db_path).parent / "dsh_home"
+
     v2 = create_v2_components(
         db_path=db_path,
         workspace_root=(
             Path(settings.v2_workspace_root) if settings.v2_workspace_root
             else Path(db_path).parent / "workspaces"
         ),
-        model_provider=model_provider,
-        tool_registry=tool_registry,
+        judge=judge,
+        aux_judge=aux_judge,
+        runtime_factory=runtime_factory,
+        dsh_home=dsh_home,
+        dsh_profile=settings.dsh_profile,
+        dsh_permission_mode=settings.dsh_permission_mode,
+        dsh_shell=settings.dsh_shell,
+        dsh_git_bash_dir=settings.dsh_git_bash_dir,
+        dsh_request_timeout_seconds=settings.dsh_request_timeout_seconds,
+        dsh_initialize_timeout_seconds=settings.dsh_initialize_timeout_seconds,
+        dsh_judge_profile=settings.dsh_judge_profile,
+        dsh_judge_reasoning_effort=settings.dsh_judge_reasoning_effort,
+        dsh_judge_max_tokens=settings.dsh_judge_max_tokens,
+        dsh_judge_session_retention_days=settings.dsh_judge_session_retention_days,
         skills_dir=skills_dir,
         default_provider=settings.v2_default_provider,
         default_model_name=settings.v2_default_model,
@@ -74,10 +97,6 @@ def create_app(
         workspace_archive_days=settings.v2_workspace_archive_days,
         eval_distill_threshold=settings.v2_eval_distill_threshold,
     )
-    # 内置工具自动发现(仅新建 registry 时;调用方传入的 registry 保持其控制权)
-    if tool_registry is None:
-        from agentteam.plugins import discover_all
-        discover_all(v2.tool_registry)
 
     @asynccontextmanager
     async def lifespan(app):

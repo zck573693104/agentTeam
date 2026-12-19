@@ -1,29 +1,29 @@
 """日程管理工人池 — v2 worker-pool 预设(由 v1 Agent 树压平:Router + 扁平工人池)。
 
-用法: 逐个 POST /api/workers 注册 WORKERS;MCP 服务随 worker 挂载
-(session 启动时注册到 ToolRegistry,工具名 mcp:{name}:*)。
+用法: 逐个 POST /api/workers 注册 WORKERS;MCP 服务随 worker 挂载(写进该工人
+每张工单的 dsh 启动补丁,工具名 mcp__<server>__<tool>)。
 """
 from __future__ import annotations
 
 from agentteam.v2.domain.worker import WorkerDef
 
+_CALENDAR_MCP = {"name": "calendar", "command": "npx", "args": ["-y", "demo-mcp-calendar"], "transport": "stdio"}
+
 WORKERS: list[WorkerDef] = [
     WorkerDef(
         name="planner",
-        system_prompt="你是日程规划师,使用 calendar MCP 查询空闲时段(find_slots)与安排日程(create)。",
-        tools=['mcp:calendar:find_slots', 'mcp:calendar:create'],
-        mcp_servers=[{"name": "calendar", "command": "npx", "args": ["-y", "demo-mcp-calendar"], "transport": "stdio"}],
+        system_prompt="你是日程规划师,使用 calendar MCP(mcp__calendar__find_slots / mcp__calendar__create)"
+                      "查询空闲时段与安排日程。",
+        mcp_servers=[_CALENDAR_MCP],
     ),
     WorkerDef(
         name="reminder",
-        system_prompt="你是提醒专员,使用 calendar MCP 设置提醒(set_reminder)。",
-        tools=['mcp:calendar:set_reminder'],
-        mcp_servers=[{"name": "calendar", "command": "npx", "args": ["-y", "demo-mcp-calendar"], "transport": "stdio"}],
+        system_prompt="你是提醒专员,使用 calendar MCP(mcp__calendar__set_reminder)设置提醒。",
+        mcp_servers=[_CALENDAR_MCP],
     ),
     WorkerDef(
         name="prioritizer",
-        system_prompt="你是优先级评估师,使用 read_file 查看任务清单,排序并说明理由。",
-        tools=['read_file'],
+        system_prompt="你是优先级评估师,用 read 查看任务清单,排序并说明理由。",
     ),
 ]
 

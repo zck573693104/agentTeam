@@ -383,12 +383,12 @@ function WorkerModal({ open, editing, nodeOptions, initialNode, onClose, onDone 
     const payload = {
       name: v.name.trim(),
       system_prompt: v.system_prompt || "",
-      provider: v.provider || "qwen",
+      provider: v.provider || "deepseek-official",
       model_name: v.model_name || undefined,
       tools: v.tools || [],
       skills: v.skills || [],
       approval_targets: v.approval_targets || [],
-      max_iterations: v.max_iterations ?? 10,
+      max_iterations: v.max_iterations ?? 100,
       enabled: true,
       org_node_id: v.org_node_id || null,
     };
@@ -397,13 +397,13 @@ function WorkerModal({ open, editing, nodeOptions, initialNode, onClose, onDone 
       if (editing) {
         await v2Put(`/workers/${editing.name}`, {
           ...payload,
-          model: v.model_name ? { provider: payload.provider, name: v.model_name } : null,
+          model: v.model_name ? { provider: payload.provider, model: v.model_name } : null,
         });
         message.success("已保存(在途工单将记授权依据过期注记)");
       } else {
         await v2Post("/workers", {
           ...payload,
-          model: v.model_name ? { provider: payload.provider, name: v.model_name } : null,
+          model: v.model_name ? { provider: payload.provider, model: v.model_name } : null,
         });
         message.success("worker 已添加");
       }
@@ -421,8 +421,8 @@ function WorkerModal({ open, editing, nodeOptions, initialNode, onClose, onDone 
     if (editing) {
       form.setFieldsValue({
         ...editing,
-        provider: editing.model?.provider ?? "qwen",
-        model_name: editing.model?.name ?? "",
+        provider: editing.model?.provider ?? "deepseek-official",
+        model_name: editing.model?.model ?? "",
         org_node_id: editing.org_node_id ?? undefined,
       });
     } else {
@@ -449,8 +449,9 @@ function WorkerModal({ open, editing, nodeOptions, initialNode, onClose, onDone 
             style={{ flex: "0 0 200px" }}>
             <Input placeholder="如 coder" disabled={!!editing} />
           </Form.Item>
-          <Form.Item name="max_iterations" label="迭代上限" style={{ flex: "0 0 140px" }}>
-            <InputNumber min={1} max={50} style={{ width: "100%" }} />
+          <Form.Item name="max_iterations" label="步数上限" style={{ flex: "0 0 140px" }}
+            tooltip="一个模型步算一步;0 = 不限">
+            <InputNumber min={0} max={1000} style={{ width: "100%" }} />
           </Form.Item>
           <Form.Item name="org_node_id" label="所属组织节点" style={{ flex: 1 }}>
             <Select allowClear placeholder="可选;挂载到组织树任意层级"
@@ -462,21 +463,22 @@ function WorkerModal({ open, editing, nodeOptions, initialNode, onClose, onDone 
             placeholder="一句话职责 + 工具使用说明(dsh: worker 不与人对话,汇报进工单轨迹)" />
         </Form.Item>
         <div style={{ display: "flex", gap: 12 }}>
-          <Form.Item name="provider" label="Provider" style={{ flex: "0 0 140px" }}>
-            <Input placeholder="qwen" />
+          <Form.Item name="provider" label="Provider(dsh 路由)" style={{ flex: "0 0 200px" }}>
+            <Input placeholder="deepseek-official" />
           </Form.Item>
-          <Form.Item name="model_name" label="模型名(留空用默认)" style={{ flex: 1 }}>
-            <Input placeholder="qwen-max" />
+          <Form.Item name="model_name" label="模型(留空用默认)" style={{ flex: 1 }}>
+            <Input placeholder="deepseek-v4-flash" />
           </Form.Item>
         </div>
-        <Form.Item name="tools" label="工具(文件工具每工单自动注入,此处声明其他)">
-          <Select mode="tags" tokenSeparators={[","]} placeholder="如 search_web、mcp:git:git_status" />
+        <Form.Item name="tools" label="工具(遗留字段:工人拥有 dsh 完整工具集 + 自己的 MCP,此处不再限制)">
+          <Select mode="tags" tokenSeparators={[","]} placeholder="仅作备注" />
         </Form.Item>
-        <Form.Item name="approval_targets" label="需人工审批的工具(P1 审批门;留空免审批)">
-          <Select mode="tags" tokenSeparators={[","]}
-            placeholder="如 write_file;['*'] 表示全部工具" />
+        <Form.Item name="approval_targets"
+          label="人工审批(越出工作区的操作:留空自动拒绝,不出工作区;填 * 转人工)"
+          tooltip="工作区内的读写与 shell 免审批,由 dsh 沙箱把关;只有越界操作才会来问">
+          <Select mode="tags" tokenSeparators={[","]} placeholder="如 *" />
         </Form.Item>
-        <Form.Item name="skills" label="Skills(skills/ 目录 .md 文件名)">
+        <Form.Item name="skills" label="Skills(技能库里的技能名,作为工人的优先技能提示)">
           <Select mode="tags" tokenSeparators={[","]} placeholder="可选" />
         </Form.Item>
       </Form>

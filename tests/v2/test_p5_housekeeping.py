@@ -1,4 +1,7 @@
-"""P5 housekeeping 测试:观察模式蒸馏回路 / 记忆淘汰 / 工作区归档。"""
+"""P5 housekeeping 测试:观察模式蒸馏回路 / 记忆淘汰 / 工作区归档。
+
+Router / Eval / 蒸馏走 Judge(FakeJudge 按序吐应答);工单执行走 dsh 假 SDK。
+"""
 from __future__ import annotations
 
 import re
@@ -8,18 +11,19 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
 
 from agentteam.api.server import create_app
-from agentteam.models.provider import ModelRef
 from agentteam.v2.api.router import build_v2_router
+from agentteam.v2.domain.events import TicketStatus
 from agentteam.v2.domain.worker import WorkerDef
 from agentteam.v2.kernel.eval_distill import EvalRules, InboundDistiller
 from agentteam.v2.kernel.eval_engine import EvalDecision
 from agentteam.v2.kernel.memory import LessonDraft, MemoryStore
 from agentteam.v2.kernel.router import RouterDecision
 from agentteam.v2.kernel.workspace import WorkspaceManager
-from tests.conftest import FakeLLM, FakeModelProvider
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_judge import FakeJudge
+from tests.dsh.fake_sdk import FakeSDK
 from tests.v2.conftest import wait_ticket_terminal
 
 
@@ -90,14 +94,12 @@ def test_workspace_archive_stale(tmp_path: Path):
 
 # —— 观察模式蒸馏回路(单元) ——
 def test_inbound_distiller_round(tmp_path: Path):
-    llm = FakeLLM()
+    llm = FakeJudge()
     llm.set_structured_responses([EvalRules(rules=[
         "样本共性:要求修改具体页面并给出验收标准的请求应接受",
         "样本共性:纯提问(无实施意图)的变体应拒绝",
     ])])
-    distiller = InboundDistiller(tmp_path / "inbound",
-                                 FakeModelProvider({"qwen-turbo": llm}),
-                                 ModelRef("qwen", "qwen-turbo"), threshold=3)
+    distiller = InboundDistiller(tmp_path / "inbound", llm, threshold=3)
     # 阈值未到 → 不蒸馏
     assert distiller.record_confirm("修登录页报错") == 1
     assert distiller.maybe_distill() is None
@@ -113,14 +115,14 @@ def test_inbound_distiller_round(tmp_path: Path):
     distiller.record_confirm("a")
     distiller.record_confirm("b")
     distiller.record_confirm("c")
-    llm.set_structured_responses([])  # 队列空 → invoke 抛 IndexError
+    llm.set_structured_responses([])  # 队列空 → structured 抛 IndexError
     assert distiller.maybe_distill() is None
     assert distiller.pending_count() == 0
 
 
 # —— 全链路:确认 → 蒸馏 → Eval prompt 注入校准规则 ——
-def _make_client(make_v2, llm_by_model, **kw):
-    v2 = make_v2(llm_by_model, **kw)
+def _make_client(make_v2, judge, **kw):
+    v2 = make_v2(judge, **kw)
     app = FastAPI()
     app.include_router(build_v2_router(v2), prefix="/api/v2")
     return TestClient(app), v2
@@ -128,20 +130,23 @@ def _make_client(make_v2, llm_by_model, **kw):
 
 def test_confirm_distills_rules_into_eval_prompt(make_v2, tmp_path: Path):
     """观察模式确认 ×5 → housekeeping 蒸馏 → 下一次 Eval prompt 带上【历史校准规则】。"""
-    main, aux = FakeLLM(), FakeLLM()
+    main, aux = FakeJudge(), FakeJudge()
     main.set_structured_responses([
         RouterDecision(action="dispatch", worker="coder", goal="g") for _ in range(5)
     ])
-    main.set_invoke_responses([AIMessage(content="done") for _ in range(5)])
     aux.set_structured_responses(
         [EvalDecision(accept=True, reason="三事实成立") for _ in range(5)]
         + [EvalRules(rules=["共性规则:给出明确验收标准的修复请求应接受"])]
         + [EvalDecision(accept=True, reason="三事实成立")]
     )
+    # 5 张转正工单各跑一个 dsh runtime:直答即收尾(3 行 transcript,不触发复盘)
+    fake = FakeSDK()
+    for _ in range(5):
+        fake.add_script(fk.say("done"))
     client, v2 = _make_client(
-        make_v2, {"qwen-max": main, "qwen-turbo": aux},
-        memory_dir=tmp_path / "memory", aux_model_name="qwen-turbo",
-        eval_distill_threshold=5,
+        make_v2, main, aux_judge=aux,
+        memory_dir=tmp_path / "memory",
+        eval_distill_threshold=5, fake_dsh=fake,
     )
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     client.post("/api/v2/sources", json={"name": "ops", "kind": "webhook",
@@ -155,7 +160,7 @@ def test_confirm_distills_rules_into_eval_prompt(make_v2, tmp_path: Path):
         confirm = client.post(f"/api/v2/sources/observe/{body['evaluation_id']}/confirm",
                               json={"by": "boss"})
         assert confirm.status_code == 200
-        wait_ticket_terminal(v2, confirm.json()["ticket_id"])
+        assert wait_ticket_terminal(v2, confirm.json()["ticket_id"]).status == TicketStatus.DONE
     # 等第 5 个工单的 housekeeping 蒸馏落盘
     rules_path = tmp_path / "memory" / "inbound" / "eval_rules.md"
     deadline = time.time() + 5
@@ -168,9 +173,7 @@ def test_confirm_distills_rules_into_eval_prompt(make_v2, tmp_path: Path):
         "actor": "alice", "thread_key": "chat-99", "text": "又一个修复任务",
     })
     assert resp.status_code == 200
-    eval_prompts = [c["messages"] for c in aux.invoked_structured
-                    if getattr(c["schema"], "__name__", "") == "EvalDecision"]
-    assert any("【历史校准规则】" in str(p) for p in eval_prompts)
+    assert any("【历史校准规则】" in p for p in aux.prompts(EvalDecision))
     # 控制台 API 可见
     mem = client.get("/api/v2/memory").json()
     assert mem["enabled"] and len(mem["inbound_rules"]) == 1
@@ -179,13 +182,12 @@ def test_confirm_distills_rules_into_eval_prompt(make_v2, tmp_path: Path):
 def test_postmortem_housekeeping_archives_stale_workspace(make_v2, tmp_path: Path):
     """复盘角色兼职保洁:超期终态工单工作区归档(直接调 postmortem.run 验证)。"""
     mem = tmp_path / "memory"
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="done")])
-    v2 = make_v2({"qwen-max": llm}, memory_dir=mem, workspace_archive_days=1)
-    _add = WorkerDef(name="coder")
-    v2.worker_repo.upsert(_add)
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    v2 = make_v2(memory_dir=mem, workspace_archive_days=1, fake_dsh=fake)
+    v2.worker_repo.upsert(WorkerDef(name="coder"))
     tid = v2.scheduler.submit_request("x", worker_name="coder")["ticket_id"]
-    wait_ticket_terminal(v2, tid)
+    assert wait_ticket_terminal(v2, tid).status == TicketStatus.DONE
     workspace = Path(v2.session_repo.list_for_ticket(tid)[0]["workspace_dir"])
     assert workspace.exists()
     # 把终态时间回拨 10 天(模拟陈旧)

@@ -9,10 +9,14 @@ from fastapi.testclient import TestClient
 
 from agentteam.v2.api.deps import create_v2_components
 from agentteam.v2.api.router import build_v2_router
+from agentteam.v2.domain.events import TicketStatus
 from agentteam.v2.domain.worker import WorkerDef
+from agentteam.v2.kernel.dsh import RuntimeConfig, RuntimeFactory
 from agentteam.v2.storage.db import init_db
 from agentteam.v2.storage.org import OrgRepo
-from tests.conftest import FakeLLM, FakeModelProvider
+from tests.dsh.fake_judge import FakeJudge
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_sdk import FakeSDK
 from tests.v2.conftest import wait_ticket_terminal
 
 
@@ -75,11 +79,14 @@ def test_delete_guards(org: OrgRepo):
 
 
 # —— API 层:工人挂载 + 树接口 + 动态加深 ——
-def _client(tmp_path: Path):
-    provider = FakeModelProvider({"qwen-max": FakeLLM()})
+def _client(tmp_path: Path, fake: FakeSDK):
+    """装配组件 + API;工人执行与研判都注入替身(不装真 SDK、不起进程)。"""
+    home = tmp_path / "dsh_home"
     v2 = create_v2_components(db_path=str(tmp_path / "v2.db"),
                               workspace_root=tmp_path / "ws",
-                              model_provider=provider)
+                              judge=FakeJudge(),
+                              runtime_factory=RuntimeFactory(RuntimeConfig(dsh_home=home), sdk=fake),
+                              dsh_home=home)
     v2.scheduler.start()  # 涉及工单执行的测试需要调度器;服务内由 lifespan 调用
     app = FastAPI()
     app.include_router(build_v2_router(v2), prefix="/api")
@@ -87,7 +94,7 @@ def _client(tmp_path: Path):
 
 
 def test_worker_attach_and_org_api(tmp_path: Path):
-    client, v2 = _client(tmp_path)
+    client, v2 = _client(tmp_path, FakeSDK())
     v2.org_repo.create("PMS部门", None, node_id="org_pms", kind="department")
     v2.org_repo.create("操作组", "org_pms", node_id="org_pms_ops")
     # 挂载到存在的节点 → 成功
@@ -120,7 +127,7 @@ def test_worker_attach_and_org_api(tmp_path: Path):
 
 
 def test_worker_persists_org_node_id(tmp_path: Path):
-    client, v2 = _client(tmp_path)
+    client, v2 = _client(tmp_path, FakeSDK())
     v2.org_repo.create("应用部", None, node_id="org_app", kind="department")
     client.post("/api/workers", json=WorkerDef(
         name="app_finance", org_node_id="org_app").to_dict())
@@ -144,40 +151,36 @@ def _seed_org(v2):
 
 def test_router_prompt_contains_org_digest(tmp_path: Path):
     """Router 派工决策 prompt 注入组织架构摘要(按树路由)。"""
-    from langchain_core.messages import AIMessage
-
     from agentteam.v2.kernel.router import RouterDecision
 
-    client, v2 = _client(tmp_path)
+    client, v2 = _client(tmp_path, FakeSDK())
     _seed_org(v2)
-    main = v2.model_provider.get_llm(v2.default_model)
+    main = v2.judge
     main.set_structured_responses([RouterDecision(action="reply", reply="demo")])
-    main.set_invoke_responses([AIMessage(content="done")])
     client.post("/api/requests", json={"text": "随便什么"})
-    prompts = [c["messages"] for c in main.invoked_structured]
-    assert any("【组织架构】" in str(p) and "报表组 [pms_report]" in str(p) for p in prompts)
+    assert any("【组织架构】" in p and "报表组 [pms_report]" in p for p in main.prompts())
     v2.scheduler.shutdown(wait=True)
     v2.conn.close()
 
 
 def test_submit_by_org_node_picks_in_subtree(tmp_path: Path):
     """按组派工:org_node=org_pms → Router 只在子树成员中选人;空子树 → 422。"""
-    from langchain_core.messages import AIMessage
-
     from agentteam.v2.kernel.router import RouterDecision
 
-    client, v2 = _client(tmp_path)
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    client, v2 = _client(tmp_path, fake)
     _seed_org(v2)
-    main = v2.model_provider.get_llm(v2.default_model)
+    main = v2.judge
     main.set_structured_responses([
         RouterDecision(action="dispatch", worker="pms_report", goal="出月报"),
     ])
-    main.set_invoke_responses([AIMessage(content="done")])
     r = client.post("/api/requests", json={"text": "给 PMS 部门出月报",
                                            "org_node": "org_pms"})
     assert r.status_code == 200
     tid = r.json()["ticket_id"]
     t = wait_ticket_terminal(v2, tid)
+    assert t.status == TicketStatus.DONE
     assert t.worker_name == "pms_report"
     # 组织外工人不在候选 → Router 兜底也只在子树内
     assert t.worker_name in {"pms_ops", "pms_report", "pms_lead"}
@@ -193,16 +196,17 @@ def test_submit_by_org_node_picks_in_subtree(tmp_path: Path):
 
 
 def test_worker_session_knows_org_identity(tmp_path: Path):
-    """工人会话 system prompt 注入组织身份(路径 + 部门负责人)。"""
-    from langchain_core.messages import AIMessage
-
-    client, v2 = _client(tmp_path)
+    """工人角色卡(dsh personaPrefix)注入组织身份(路径 + 部门负责人)。"""
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    client, v2 = _client(tmp_path, fake)
     _seed_org(v2)
-    main = v2.model_provider.get_llm(v2.default_model)
-    main.set_invoke_responses([AIMessage(content="done")])
     tid = v2.scheduler.submit_request("x", worker_name="pms_ops")["ticket_id"]
     wait_ticket_terminal(v2, tid)
-    sys = main.invoked_messages[0][0].content
+    # 角色卡是 transcript 的 system 行
+    msgs = v2.message_repo.list_for_session(v2.session_repo.list_for_ticket(tid)[0]["id"])
+    sys = msgs[0]["content"]
+    assert msgs[0]["role"] == "system"
     assert "【组织身份】" in sys
     assert "PMS部门 › 操作组" in sys
     assert "负责人: pms_lead" in sys

@@ -1,4 +1,4 @@
-/** V2 技能库:skills/ 目录 .md 文件(worker.skills 引用)。 */
+/** V2 技能库:dsh 的技能根目录 <DSH_HOME>/skills 里的技能(worker.skills 引用作优先提示)。 */
 import { useFetch } from "../../hooks/useFetch";
 import { PageHeader } from "../../components/PageHeader";
 
@@ -21,7 +21,7 @@ export default function V2Skills() {
       </div>
       {data && data.skills.length === 0 && (
         <div className="at-panel at-fade-in" style={{ padding: 56, textAlign: "center", color: "var(--at-text-faint)", fontFamily: "var(--at-font-mono)", fontSize: 13 }}>
-          ◌ EMPTY · skills/ 目录无 .md 技能文件
+          ◌ EMPTY · 技能库为空(&lt;DSH_HOME&gt;/skills 下没有合 dsh 格式的技能)
         </div>
       )}
     </div>

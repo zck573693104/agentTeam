@@ -8,8 +8,8 @@ def test_defaults():
     s = Settings()
     assert s.db_path == "data/agentteam_v2.db"
     assert s.v2_max_session_workers == 8
-    assert s.v2_default_provider == "qwen"
-    assert s.v2_default_model == "qwen-max"
+    assert s.v2_default_provider == "deepseek-official"
+    assert s.v2_default_model == "deepseek-v4-flash"
     assert s.v2_workspace_root == ""
     assert s.notify_retry_max == 5
 

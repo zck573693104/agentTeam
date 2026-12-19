@@ -8,29 +8,29 @@
 - cancel: 撤权(任意非终态;dsh: 人的停止 = revoked_by_human)
 - on_pool_changed: worker pool 配置热更新 → 在途 Ticket 记授权依据过期注记
 
-内存态:一把锁 + 在跑集合 + 撤权标记集合;状态全在 SQLite。
+执行本身不在这里:每张工单由 RuntimeFactory 交给一个 dsh(DeepSeek Harness)
+进程,见 kernel/dsh/runtime.py。
+
+内存态:一把锁 + 追问队列 + 热更新注记;状态全在 SQLite。
 """
 from __future__ import annotations
 
 import json
 import queue
-import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
 from agentteam.logging_config import get_logger
-from agentteam.models.provider import ModelProvider, ModelRef
-from agentteam.tools.registry import ToolRegistry
 from agentteam.v2.domain import events as ev
+from agentteam.v2.domain.discipline import WORKER_DISCIPLINE
 from agentteam.v2.domain.events import SessionStatus, TicketStatus
 from agentteam.v2.domain.mandate import Mandate, policy_version_for_pool
 from agentteam.v2.domain.ticket import Ticket
 from agentteam.v2.domain.worker import WorkerDef
-from agentteam.v2.kernel.attention import AttentionRepo  # noqa: F401 (re-export)
+from agentteam.v2.kernel.dsh import Judge, ModelRoute, RuntimeFactory, close_judges
 from agentteam.v2.kernel.router import Router
-from agentteam.v2.kernel.session import WorkerSession
 from agentteam.v2.kernel.skills import SkillLoader
 from agentteam.v2.kernel.workspace import WorkspaceManager
 from agentteam.v2.notify.outbox import format_message
@@ -62,11 +62,12 @@ class Scheduler:
         attention_repo: AttentionRepo,
         worker_repo: WorkerRepo,
         bus: EventBus,
-        model_provider: ModelProvider,
-        tool_registry: ToolRegistry,
+        judge: Judge,               # Router 派工研判
+        aux_judge: Judge | None,    # 复盘用(与 judge 不同对象时关停要一并关掉)
+        runtimes: RuntimeFactory,
         skill_loader: SkillLoader,
         workspace_root: Path,
-        default_model: ModelRef,
+        default_model: ModelRoute,  # 工人未指定模型时的 dsh 路由
         max_session_workers: int = 8,
         thread_repo: ThreadRepo | None = None,
         subscription_repo: SubscriptionRepo | None = None,
@@ -89,15 +90,16 @@ class Scheduler:
         self.notify_webhook_url = notify_webhook_url
         self.console_url = console_url
         self.bus = bus
-        self.mp = model_provider
-        self.registry = tool_registry
+        self.judge = judge
+        self.aux_judge = aux_judge or judge
+        self.runtimes = runtimes
         self.skill_loader = skill_loader
         self.memory_store = memory_store
         self.postmortem = postmortem
         self.org_repo = org_repo
         self.workspaces = WorkspaceManager(workspace_root)
         self.default_model = default_model
-        self.router = Router(model_provider, default_model, memory_store=memory_store,
+        self.router = Router(judge, memory_store=memory_store,
                              org_digest_fn=self._org_digest)
         self._pool = ThreadPoolExecutor(
             max_workers=max_session_workers, thread_name_prefix="v2-session",
@@ -109,7 +111,6 @@ class Scheduler:
         self._wake = threading.Event()
         self._stop_flag = False
         self._lock = threading.Lock()
-        self._cancelled: set[str] = set()  # ticket_ids 要求中断(协作式)
         self._policy_noted: dict[str, str] = {}  # ticket_id → 已注记的当前版本(防重复注记)
         self._follow_ups: dict[str, list[tuple[str, str]]] = {}  # ticket_id → [(text, by)]
 
@@ -129,6 +130,8 @@ class Scheduler:
             self._dispatch_thread.join(timeout=5)
         self._pool.shutdown(wait=wait)
         self._pm_pool.shutdown(wait=wait)
+        self.runtimes.close_all()  # 等待人工的工单还占着进程,一并释放(状态不动)
+        close_judges(self.judge, self.aux_judge)
 
     def _recover(self) -> None:
         """崩溃恢复:pending 重排;孤儿 running session 标 failed;
@@ -270,7 +273,8 @@ class Scheduler:
         ok = self.tickets.cancel(ticket_id)
         if not ok:
             return False
-        self._cancelled.add(ticket_id)
+        self._forget(ticket_id)  # 等待人工的工单不会再回到 _run_session,这里就得清
+        self.runtimes.abort(ticket_id)  # 人的停止 = 撤权:关掉工单的 dsh 进程
         self._emit(ticket_id, ev.TICKET_CANCELLED, actor=by, payload={
             "revoked_by_human": True, "from_status": ticket.status.value,
         })
@@ -283,9 +287,6 @@ class Scheduler:
                     "attention_id": att["id"], "decision": "revoked",
                 })
         return True
-
-    def is_cancelled(self, ticket_id: str) -> bool:
-        return ticket_id in self._cancelled
 
     # —— Attention 恢复(dsh: 审批 = 授权延续;回答 = 解除阻塞) ——
     def resume_attention(
@@ -344,10 +345,10 @@ class Scheduler:
         self._run_session(self.tickets.get(ticket_id), session_id=attention["session_id"],
                           attention=attention, decision=decision, answer=answer)
 
-    # —— P4: 技能提案决定(复盘产出 → 人工审批 → 技能库热晋升) ——
+    # —— P4: 技能提案决定(复盘产出 → 人工审批 → 晋升进技能库) ——
     def _decide_proposal(self, att: dict, decision: str, decided_by: str,
                          reason: str | None) -> dict:
-        """审批技能提案:approve → 写技能文件 + 热加载;reject → 仅记档。
+        """审批技能提案:approve → 写进技能库(dsh 监视目录,热加载);reject → 仅记档。
 
         提案所在工单已终态,故不走会话恢复/工单状态机。
         """
@@ -357,15 +358,8 @@ class Scheduler:
         if decision == "approve":
             if not skill_name or not content:
                 raise ValueError("提案缺少 skill_name 或 content,无法晋升")
-            safe_name = self._safe_skill_name(skill_name)
-            skills_dir = self.skill_loader._skills_dir
-            if skills_dir is None:
-                raise ValueError(
-                    "未配置技能目录(AGENTTEAM_SKILLS_DIR),无法晋升技能提案",
-                )
-            target = Path(skills_dir) / f"{safe_name}.md"
-            if target.exists():
-                raise ValueError(f"技能 '{safe_name}' 已存在,拒绝覆盖;请先改名提案")
+            if self.skill_loader.has(skill_name):  # 先查后决定:晋升不了就别消耗提案
+                raise ValueError(f"技能 '{skill_name}' 已存在,拒绝覆盖;请先改名提案")
         if not self.attentions.decide(att["id"], decision=decision,
                                       decided_by=decided_by, reason=reason):
             raise RuntimeError("attention already decided (race)")
@@ -374,21 +368,12 @@ class Scheduler:
                    payload={"attention_id": att["id"], "decision": decision,
                             "type": "proposal"})
         if decision == "approve":
-            target.write_text(content, encoding="utf-8")
-            self.skill_loader.reload()
+            target = self.skill_loader.promote(skill_name, content, payload.get("summary") or "")
             self._emit(att["ticket_id"], ev.SKILL_PROMOTED, actor=decided_by,
                        session_id=att["session_id"],
-                       payload={"skill_name": safe_name, "attention_id": att["id"]})
+                       payload={"skill_name": target.stem, "attention_id": att["id"]})
         return {"ok": True, "attention_id": att["id"], "decision": decision,
                 "type": "proposal"}
-
-    @staticmethod
-    def _safe_skill_name(name: str) -> str:
-        """技能文件名收敛:小写字母/数字/连字符/下划线,≤64 字符。"""
-        cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip().lower()).strip("-")
-        if not cleaned:
-            raise ValueError(f"技能名不合法: {name!r}")
-        return cleaned[:64]
 
     # —— P4: 终态复盘(独立单线程池,sleep-time 角色) ——
     def _schedule_postmortem(self, ticket_id: str) -> None:
@@ -482,10 +467,16 @@ class Scheduler:
                                 json.dumps(body, ensure_ascii=False))
 
     def _pop_follow_ups(self, ticket_id: str) -> list[tuple[str, str]]:
-        """取走该工单积压的追问(session 在迭代边界消费)。"""
+        """取走该工单积压的追问(当前轮结束后作为新一轮送入)。"""
         with self._lock:
             items = self._follow_ups.pop(ticket_id, [])
         return items
+
+    def _forget(self, ticket_id: str) -> None:
+        """工单到头了:在途状态一并清掉(追问队列 / 热更新注记)。"""
+        with self._lock:
+            self._follow_ups.pop(ticket_id, None)
+            self._policy_noted.pop(ticket_id, None)
 
     def _dispatch_loop(self) -> None:
         while not self._stop_flag:
@@ -554,33 +545,26 @@ class Scheduler:
                 session_id = uuid4().hex
                 # A2: git 仓库工单 → worktree 隔离(分支 agentteam/<ticket>);否则普通目录
                 workspace = self.workspaces.for_ticket(ticket.id, ticket.repo_path)
-                model_dict = worker.model or {
-                    "provider": self.default_model.provider, "name": self.default_model.name,
-                }
                 self.sessions.create(
                     session_id, ticket.id, worker.name, str(workspace),
-                    worker.max_iterations, model_dict,
+                    worker.max_iterations, self._model_json(worker),
                 )
-            session = WorkerSession(
+            runtime = self.runtimes.acquire(
                 ticket=ticket, session_id=session_id, worker=worker,
                 workspace_dir=Path(self.sessions.get(session_id)["workspace_dir"]),
-                model_provider=self.mp, tool_registry=self.registry,
-                skill_loader=self.skill_loader,
+                persona=self._persona(ticket, worker),
                 ticket_repo=self.tickets, session_repo=self.sessions,
                 message_repo=self.messages, event_repo=self.events,
                 attention_repo=self.attentions, bus=self.bus,
-                default_model=self.default_model,
-                memory_store=self.memory_store,
-                org_identity=self._org_identity(worker),
-                is_cancelled=self.is_cancelled,
                 pop_follow_ups=lambda: self._pop_follow_ups(ticket.id),
             )
             if attention is not None:
-                result = session.resume_after_decision(attention, decision or "answer", answer)
+                result = runtime.resume_after_decision(attention, decision or "answer", answer)
             else:
-                result = session.run()
+                result = runtime.run()
         except Exception as exc:
             logger.exception("ticket %s crashed outside session loop", ticket.id)
+            self._forget(ticket.id)
             if self.tickets.cas_status(ticket.id, TicketStatus.RUNNING, TicketStatus.FAILED,
                                        result=f"执行异常: {exc}"[:500]):
                 self._emit(ticket.id, ev.TICKET_STATUS_CHANGED,
@@ -603,7 +587,38 @@ class Scheduler:
                 "to": "waiting_human", "attention_id": result.attention_id,
             })
         elif result.status == SessionStatus.CANCELLED:
-            # cancel() 已落状态;这里只补会话级事件
-            self._emit(ticket.id, ev.SESSION_ENDED, payload={
-                "status": "cancelled", "note": "revoked_by_human",
-            })
+            pass  # cancel() 已落状态;会话级事件由 runtime 在收尾时发出
+        if result.status != SessionStatus.WAITING_HUMAN:
+            self._forget(ticket.id)  # 到头了:追问队列不再有人消费
+
+    # —— 工人 → dsh ——
+    def _model_json(self, worker: WorkerDef) -> dict:
+        """会话行记录的模型路由(工人未指定则记部署默认)。"""
+        return worker.model or self.default_model.as_dict()
+
+    def _persona(self, ticket: Ticket, worker: WorkerDef) -> str:
+        """工人角色卡(dsh system-prompt.personaPrefix):职责 + 优先技能 + 组织身份 + 历史教训 + 汇报纪律。
+
+        P4 记忆注入:检索与任务相关的历史教训(Letta 范式:主 agent 只读记忆)。
+        """
+        memory_block = ""
+        if self.memory_store is not None:
+            recall = self.memory_store.recall(ticket.task, ticket.repo_path)
+            memory_block = recall.block
+            if recall.ids:
+                self.memory_store.record_use(recall.ids)
+        return "\n\n".join(p for p in (
+            worker.system_prompt, self._skills_hint(worker), self._org_identity(worker),
+            memory_block, WORKER_DISCIPLINE,
+        ) if p)
+
+    def _skills_hint(self, worker: WorkerDef) -> str:
+        """工人的优先技能:dsh 把全库技能的目录给每个工人,这里只点名提示它先用哪些。
+
+        技能正文不进提示词 —— 模型经 skill 工具按需加载。
+        """
+        names = self.skill_loader.existing(worker.skills)
+        if not names:
+            return ""
+        return (f"【优先技能】{'、'.join(names)}"
+                "(与任务相关时先用 skill 工具加载这些技能,再动手)")

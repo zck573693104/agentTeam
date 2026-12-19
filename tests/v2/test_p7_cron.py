@@ -4,12 +4,11 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from langchain_core.messages import AIMessage
-
 from agentteam.v2.domain.worker import WorkerDef
 from agentteam.v2.sources.poll import CronSource
-from agentteam.v2.sources.protocol import Trigger
-from tests.conftest import FakeLLM, FakeModelProvider
+from tests.dsh.fake_judge import FakeJudge
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_sdk import FakeSDK
 
 
 def _cron(config: dict, now_hm=("09", "05"), stats_fn=None):
@@ -59,44 +58,55 @@ def test_skip_eval_and_duplicate_short_circuit(tmp_path: Path):
     from agentteam.v2.api.deps import create_v2_components
     from agentteam.v2.api.router import build_v2_router
     from agentteam.v2.domain.events import TicketStatus
-    from tests.v2.conftest import wait_ticket_terminal
+    from tests.v2.conftest import _runtime_factory, wait_ticket_terminal
 
-    main = FakeLLM()
-    main.set_invoke_responses([AIMessage(content="晨报已生成")])
+    # 辅助模型在本用例里不该被调用(skip_eval 短路 Eval;承接人由源指定 → Router 不进 LLM);
+    # 承接人的执行走假 dsh SDK(不注入 runtime_factory 会去起真实 runtime)
+    main = FakeJudge()
+    fake = FakeSDK()
+    fake.set_script(fk.say("晨报已生成"))
     v2 = create_v2_components(db_path=str(tmp_path / "v2.db"),
                               workspace_root=tmp_path / "ws",
-                              model_provider=FakeModelProvider({"qwen-max": main}))
-    v2.worker_repo.upsert(WorkerDef(name="pms_lead"))
-    v2.scheduler.start()
-    app = FastAPI()
-    app.include_router(build_v2_router(v2), prefix="/api")
-    client = TestClient(app)
+                              judge=main,
+                              runtime_factory=_runtime_factory(fake, tmp_path / "dsh_home"),
+                              dsh_home=tmp_path / "dsh_home")
+    try:
+        v2.worker_repo.upsert(WorkerDef(name="pms_lead"))
+        v2.scheduler.start()
+        app = FastAPI()
+        app.include_router(build_v2_router(v2), prefix="/api")
+        client = TestClient(app)
 
-    # 受信机器源:skip_eval + 指定承接人
-    client.post("/api/sources", json={"name": "cron_daily", "kind": "cron", "config": {
-        "schedule": "09:00", "text": "生成今日晨报", "skip_eval": True,
-        "worker": "pms_lead", "allowed_actors": ["cron"], "mode": "auto",
-    }})
-    body = client.post("/api/sources/cron_daily/webhook", json={
-        "actor": "cron", "thread_key": "cron-cron_daily",
-        "text": "生成今日晨报",
-        "raw": {"external_id": "cron-cron_daily-2026-11-22"},
-    }).json()
-    assert body["decision"] == "accepted"      # skip_eval: 不研判直接接受
-    assert len(main.invoked_structured) == 0   # Eval 没被调用
-    tid = body["ticket_id"]
-    assert wait_ticket_terminal(v2, tid).status == TicketStatus.DONE
-    assert v2.ticket_repo.get(tid).worker_name == "pms_lead"  # 源指定承接人
+        # 受信机器源:skip_eval + 指定承接人
+        client.post("/api/sources", json={"name": "cron_daily", "kind": "cron", "config": {
+            "schedule": "09:00", "text": "生成今日晨报", "skip_eval": True,
+            "worker": "pms_lead", "allowed_actors": ["cron"], "mode": "auto",
+        }})
+        body = client.post("/api/sources/cron_daily/webhook", json={
+            "actor": "cron", "thread_key": "cron-cron_daily",
+            "text": "生成今日晨报",
+            "raw": {"external_id": "cron-cron_daily-2026-11-22"},
+        }).json()
+        assert body["decision"] == "accepted"      # skip_eval: 不研判直接接受
+        assert len(main.calls) == 0   # Eval 没被调用
+        tid = body["ticket_id"]
+        t = wait_ticket_terminal(v2, tid)
+        assert t.status == TicketStatus.DONE
+        assert t.result == "晨报已生成"             # 承接人在 dsh runtime 里产出晨报
+        assert t.worker_name == "pms_lead"         # 源指定承接人
 
-    # 同 external_id 回放 → duplicate 短路,不重复立项
-    body2 = client.post("/api/sources/cron_daily/webhook", json={
-        "actor": "cron", "thread_key": "cron-cron_daily",
-        "text": "生成今日晨报",
-        "raw": {"external_id": "cron-cron_daily-2026-11-22"},
-    }).json()
-    assert body2["decision"] == "duplicate"
-    done_tickets = [t for t in v2.ticket_repo.list_by_status(TicketStatus.DONE)
-                    if t.worker_name == "pms_lead"]
-    assert len(done_tickets) == 1
-    v2.scheduler.shutdown(wait=True)
-    v2.conn.close()
+        # 同 external_id 回放 → duplicate 短路,不重复立项
+        body2 = client.post("/api/sources/cron_daily/webhook", json={
+            "actor": "cron", "thread_key": "cron-cron_daily",
+            "text": "生成今日晨报",
+            "raw": {"external_id": "cron-cron_daily-2026-11-22"},
+        }).json()
+        assert body2["decision"] == "duplicate"
+        assert len(main.calls) == 0   # 回放同样不进 LLM
+        done_tickets = [tk for tk in v2.ticket_repo.list_by_status(TicketStatus.DONE)
+                        if tk.worker_name == "pms_lead"]
+        assert len(done_tickets) == 1
+        assert len(fake.harnesses) == 1            # 只为第一张工单起过一个 runtime
+    finally:
+        v2.scheduler.shutdown(wait=True)
+        v2.conn.close()

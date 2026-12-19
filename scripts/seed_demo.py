@@ -93,8 +93,7 @@ def main() -> None:
     workers.upsert(WorkerDef(
         name="reviewer",
         system_prompt="你是代码评审员,负责 diff review 与清单核查;"
-                      "用 read_file/list_dir 检查产出,按评审清单逐项给出结论。",
-        tools=["search_web"], max_iterations=8,
+                      "用 read/glob/grep 检查产出,按评审清单逐项给出结论。",
     ))
 
     # —— 1.5 组织架构树(P6: 任意深度;工人挂载节点) ——
@@ -136,18 +135,18 @@ def main() -> None:
         ))
         sid = f"demo_s_{t1}"
         ws = workspaces.for_ticket(t1, demo_repo)
-        sessions.create(sid, t1, "coder", str(ws), 12,
-                        {"provider": "qwen", "name": "qwen-max"})
+        sessions.create(sid, t1, "coder", str(ws), 100,
+                        {"provider": "deepseek-official", "model": "deepseek-v4-flash"})
         sessions.cas_status(sid, SessionStatus.RUNNING, SessionStatus.DONE)
         sessions.add_tokens(sid, 3800, 620)
         messages.append(sid, "system", "你是编码工程师…(demo)")
         messages.append(sid, "user", "把 app.txt 更新为 v2 版本内容,并新增 release.md 记录变更。")
         messages.append(sid, "assistant", "", tool_calls=[
-            {"name": "write_file", "args": {"path": "app.txt", "content": "v2"},
+            {"name": "write", "args": {"path": "app.txt", "content": "v2"},
              "id": "demo-c1"}])
         messages.append(sid, "tool", "Wrote 2 characters to app.txt", tool_call_id="demo-c1")
         messages.append(sid, "assistant", "", tool_calls=[
-            {"name": "write_file", "args": {"path": "release.md",
+            {"name": "write", "args": {"path": "release.md",
                                             "content": "# v2\n- app.txt 升级 v2"}, "id": "demo-c2"}])
         messages.append(sid, "tool", "Wrote 17 characters to release.md", tool_call_id="demo-c2")
         messages.append(sid, "assistant", "已完成:app.txt 更新为 v2,新增 release.md 记录变更点。")
@@ -156,11 +155,11 @@ def main() -> None:
                                         "via": "explicit"}),
             (ev.TICKET_DISPATCHED, "system", {"worker": "coder", "note": "目标明确,派 coder"}),
             (ev.TICKET_STATUS_CHANGED, "system", {"to": "running"}),
-            (ev.SESSION_STARTED, "coder", {"worker": "coder", "resumed": False}),
-            (ev.ATTENTION_CREATED, "coder", {"type": "approval", "tool": "write_file"}),
+            (ev.SESSION_STARTED, "coder", {"worker": "coder", "resumed": False, "runtime": "dsh"}),
+            (ev.ATTENTION_CREATED, "coder", {"type": "approval", "tool": "write"}),
             (ev.ATTENTION_DECIDED, "boss", {"decision": "approve", "type": "approval"}),
-            (ev.TOOL_CALLED, "coder", {"tool": "write_file", "worker": "coder"}),
-            (ev.TOOL_RESULT, "coder", {"tool": "write_file", "ok": True,
+            (ev.TOOL_CALLED, "coder", {"tool": "write", "worker": "coder"}),
+            (ev.TOOL_RESULT, "coder", {"tool": "write", "ok": True,
                                        "result_preview": "Wrote 2 characters to app.txt"}),
             (ev.SESSION_ENDED, "coder", {"status": "done"}),
             (ev.TICKET_STATUS_CHANGED, "system", {"to": "done"}),
@@ -182,14 +181,14 @@ def main() -> None:
         ))
         sid = f"demo_s_{t2}"
         ws = workspaces.for_ticket(t2)
-        sessions.create(sid, t2, "coder", str(ws), 12,
-                        {"provider": "qwen", "name": "qwen-max"})
+        sessions.create(sid, t2, "coder", str(ws), 100,
+                        {"provider": "deepseek-official", "model": "deepseek-v4-flash"})
         sessions.cas_status(sid, SessionStatus.RUNNING, SessionStatus.DONE)
         sessions.add_tokens(sid, 1200, 180)
         messages.append(sid, "system", "你是编码工程师…(demo)")
         messages.append(sid, "user", "在工单工作区写一个 hello.txt,内容: hello agentteam。")
         messages.append(sid, "assistant", "", tool_calls=[
-            {"name": "write_file", "args": {"path": "hello.txt", "content": "hello agentteam"},
+            {"name": "write", "args": {"path": "hello.txt", "content": "hello agentteam"},
              "id": "demo-c3"}])
         messages.append(sid, "tool", "Wrote 15 characters to hello.txt", tool_call_id="demo-c3")
         messages.append(sid, "assistant", "已写入 hello.txt。")
@@ -216,8 +215,8 @@ def main() -> None:
         ))
         sid = f"demo_s_{t3}"
         ws = workspaces.for_ticket(t3)
-        sessions.create(sid, t3, "coder", str(ws), 12,
-                        {"provider": "qwen", "name": "qwen-max"})
+        sessions.create(sid, t3, "coder", str(ws), 100,
+                        {"provider": "deepseek-official", "model": "deepseek-v4-flash"})
         sessions.cas_status(sid, SessionStatus.RUNNING, SessionStatus.FAILED)
         sessions.add_tokens(sid, 9800, 2400)
         messages.append(sid, "system", "你是编码工程师…(demo)")
@@ -247,8 +246,8 @@ def main() -> None:
         ))
         sid = f"demo_s_{t4}"
         ws = workspaces.for_ticket(t4)
-        sessions.create(sid, t4, "coder", str(ws), 12,
-                        {"provider": "qwen", "name": "qwen-max"})
+        sessions.create(sid, t4, "coder", str(ws), 100,
+                        {"provider": "deepseek-official", "model": "deepseek-v4-flash"})
         sessions.cas_status(sid, SessionStatus.RUNNING, SessionStatus.WAITING_HUMAN)
         messages.append(sid, "system", "你是编码工程师…(demo)")
         messages.append(sid, "user", "为报表模块设计数据导出功能的数据模型。")
@@ -277,8 +276,8 @@ def main() -> None:
         ))
         sid = f"demo_s_{t6}"
         ws = workspaces.for_ticket(t6)
-        sessions.create(sid, t6, "reviewer", str(ws), 8,
-                        {"provider": "qwen", "name": "qwen-max"})
+        sessions.create(sid, t6, "reviewer", str(ws), 100,
+                        {"provider": "deepseek-official", "model": "deepseek-v4-flash"})
         sessions.cas_status(sid, SessionStatus.RUNNING, SessionStatus.DONE)
         messages.append(sid, "system", "你是代码评审员…(demo)")
         messages.append(sid, "user", "把最近几次代码评审的固定动作沉淀为可复用技能。")
@@ -292,7 +291,7 @@ def main() -> None:
             "- [ ] 变更说明写入 release.md\n"
         )
         att = attentions.create(t6, sid, "proposal", payload={
-            "skill_name": "code_review_checklist",
+            "skill_name": "code-review-checklist",
             "content": proposal_content,
             "summary": "从多次评审任务蒸馏的可复用评审流程",
             "worker": "postmortem",
@@ -305,9 +304,9 @@ def main() -> None:
             (ev.TICKET_STATUS_CHANGED, "system", {"to": "done"}),
             (ev.POSTMORTEM_COMPLETED, "postmortem",
              {"outcome_summary": "评审流程可复用,已提案", "lesson_count": 0,
-              "lesson_ids": [], "skill_proposed": "code_review_checklist"}),
+              "lesson_ids": [], "skill_proposed": "code-review-checklist"}),
             (ev.SKILL_PROPOSED, "postmortem",
-             {"skill_name": "code_review_checklist",
+             {"skill_name": "code-review-checklist",
               "summary": "从多次评审任务蒸馏的可复用评审流程"}),
             (ev.ATTENTION_CREATED, "postmortem", {"type": "proposal"}),
         ]:
@@ -318,8 +317,9 @@ def main() -> None:
                    if a["ticket_id"] == t1]:
         sid1 = f"demo_s_{t1}"
         a = attentions.create(t1, sid1, "approval", payload={
-            "tool": "write_file", "args": {"path": "app.txt", "content": "v2"},
-            "worker": "coder", "decision_effect": "approve = 授权延续并执行;reject = 该操作终止",
+            "tool": "write", "args": {"path": "app.txt", "content": "v2"},
+            "worker": "coder", "tool_call_id": "demo-c1", "reason": "operation outside the workspace",
+            "decision_effect": "approve=授权延续并执行;reject=该操作终止(worker 可改道)",
             "diff": "--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-v1\n+v2\n",
         })
         attentions.decide(a["id"], decision="approve", decided_by="boss")

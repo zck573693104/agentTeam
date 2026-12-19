@@ -51,7 +51,7 @@ def build_v2_router(v2: V2Components) -> APIRouter:
 
     @router.get("/skills")
     def list_skills():
-        """可用技能(skills/ 目录 .md 文件名;worker.skills 引用)。"""
+        """技能库(dsh 的用户技能根目录 <DSH_HOME>/skills)里的技能名;worker.skills 引用。"""
         return {"skills": v2.skill_loader.list_available()}
 
     @router.get("/memory")
@@ -71,7 +71,7 @@ def build_v2_router(v2: V2Components) -> APIRouter:
             "ok": True,
             "workers": len(v2.worker_repo.list_all()),
             "default_model": {
-                "provider": v2.default_model.provider, "name": v2.default_model.name,
+                "provider": v2.default_model.provider, "model": v2.default_model.model,
             },
         }
 

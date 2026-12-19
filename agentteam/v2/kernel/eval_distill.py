@@ -20,7 +20,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from agentteam.logging_config import get_logger
-from agentteam.models.provider import ModelProvider, ModelRef
+from agentteam.v2.kernel.dsh import Judge
 
 logger = get_logger("v2.kernel.eval_distill")
 
@@ -50,13 +50,11 @@ class InboundDistiller:
     def __init__(
         self,
         root: Path | None,
-        model_provider: ModelProvider,
-        aux_model: ModelRef,
+        judge: Judge,
         threshold: int = 5,
     ) -> None:
         self._root = root          # memory/inbound 目录;None = 停用
-        self._mp = model_provider
-        self._aux_model = aux_model
+        self._judge = judge
         self._threshold = threshold
         self._lock = threading.Lock()
         self._rules_cache: list[str] | None = None
@@ -98,12 +96,14 @@ class InboundDistiller:
             samples="\n".join(f"- {s}" for s in samples) or "(空)",
         )
         try:
-            llm = self._mp.get_llm(self._aux_model)
-            result = llm.with_structured_output(EvalRules).invoke(prompt)
-            rules = result.rules if isinstance(result, EvalRules) else EvalRules(**result).rules
-        except Exception as exc:
+            result = self._judge.structured(EvalRules, prompt)
+        except Exception as exc:  # noqa: BLE001 — 蒸馏失败:样本已取走,下次攒够再来
             logger.warning("eval rules distill failed: %s", exc)
             return None
+        if result is None:
+            logger.warning("eval rules distill unavailable")
+            return None
+        rules = result.rules if isinstance(result, EvalRules) else EvalRules(**result).rules
         cleaned = []
         for r in rules:
             line = re.sub(r"\s+", " ", str(r)).strip()[:_MAX_RULE_LINE]

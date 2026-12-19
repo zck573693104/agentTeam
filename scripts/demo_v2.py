@@ -1,71 +1,59 @@
-"""v2 GUI 演示启动器(无需真实模型 Key)。
+"""v2 GUI 演示启动器(无需真实模型 Key、不起 dsh 进程)。
 
-注入脚本化 Fake 模型驱动完整 dsh 流程:
-- 请求 → Router 确定性派工(指定 worker)或 LLM 路由 → 工单
-- Worker 首轮调用 write_file(触发审批门 → Attention)
-- 人工批准后真实写入文件并完成;再次请求则直接完成
+注入测试用的假 SDK 与假研判,驱动完整的 dsh 流程:
+- 请求 → Router 派工(指定 worker 则确定性派工)→ 工单 → dsh runtime
+- 工人首轮越出工作区写文件 → 沙箱升级 → 审批注意件 → 人工批准后写入并完成
 - Source webhook: Eval 判定 accept → observe 记录;confirm 转正立项
+
+工人需开启人工审批(dev_pool 预设的 coder 即是),否则越界操作会被自动拒绝。
 
 启动: python -m uvicorn scripts.demo_v2:app --port 8000
 """
 from __future__ import annotations
 
-import threading
-
-from langchain_core.messages import AIMessage
+from pathlib import Path
 
 from agentteam.api.server import create_app
-from agentteam.models.provider import ModelProvider
+from agentteam.v2.kernel.dsh import RuntimeConfig, RuntimeFactory
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_judge import FakeJudge
+from tests.dsh.fake_sdk import FakeSDK, Script
 
 
-class DemoLLM:
-    """脚本化 LLM:按调用次序轮换行为,可重复执行。"""
+class DemoJudge(FakeJudge):
+    """研判替身:Router 一律派给 coder,Eval 一律接受。"""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._invoke_count = 0
-
-    def bind_tools(self, tools, **kwargs):
-        return self
-
-    def with_structured_output(self, schema, **kwargs):
+    def structured(self, schema, prompt):
         name = getattr(schema, "__name__", "")
+        if name == "RouterDecision":
+            return schema(action="dispatch", worker="coder", goal="处理入站请求(demo)",
+                          acceptance="demo", note="demo route")
+        if name == "EvalDecision":
+            return schema(accept=True, reason="demo: 三事实成立")
+        return super().structured(schema, prompt)
 
-        class _Structured:
-            def invoke(self, messages, **kw):
-                if name == "RouterDecision":
-                    # 自动模式转正/未指定 worker 时的路由决策
-                    return schema(
-                        action="dispatch", worker="coder",
-                        goal=str(messages)[:0] or "处理入站请求(demo)",
-                        acceptance="demo", note="demo route",
-                    )
-                # EvalDecision
-                return schema(accept=True, reason="demo: 三事实成立")
 
-        return _Structured()
+def _write_hello(workspace: Path) -> str:
+    (workspace / "hello.txt").write_text("v2 demo — 由人工批准后写入", encoding="utf-8")
+    return "Wrote hello.txt"
 
-    def invoke(self, messages, **kwargs):
+
+class DemoSDK(FakeSDK):
+    """dsh 替身:每个会话首轮都请求越界写文件(触发审批),其后直接完成。"""
+
+    def script_for(self, session_id: str) -> Script:
         with self._lock:
-            self._invoke_count += 1
-            n = self._invoke_count
-        # 首个会话首轮: 触发写文件审批;其后所有调用直接完成
-        if n == 1:
-            return AIMessage(content="", tool_calls=[{
-                "name": "write_file",
-                "args": {"path": "hello.txt", "content": "v2 demo — 由人工批准后写入"},
-                "id": "demo-call-1",
-            }])
-        return AIMessage(content="demo 工单已完成:文件已就位,验收通过。")
+            if session_id not in self.scripts:
+                self.scripts[session_id] = Script([
+                    fk.escalate("write", {"path": "hello.txt", "content": "v2 demo"},
+                                result="Wrote hello.txt", effect=_write_hello),
+                    fk.say("demo 工单已完成:文件已就位,验收通过。"),
+                ])
+            return self.scripts[session_id]
 
 
-class DemoProvider(ModelProvider):
-    """全部模型名 → DemoLLM。"""
-
-    def get_llm(self, ref):
-        return _DEMO_LLM
-
-
-_DEMO_LLM = DemoLLM()
-
-app = create_app(model_provider=DemoProvider())
+app = create_app(
+    judge=DemoJudge(),
+    runtime_factory=RuntimeFactory(RuntimeConfig(dsh_home=Path("data") / "dsh_home_demo"),
+                                   sdk=DemoSDK()),
+)

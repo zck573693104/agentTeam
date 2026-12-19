@@ -1,9 +1,9 @@
 /**
  * V2 注意件收件箱(v2 默认落地页)。
  *
- * dsh 语义: Attention = 等待人的结构化问题,一次一个;
- * approval → 批准(授权延续并执行)/拒绝(授权终止);
- * question → 回答(注入 transcript 解除阻塞)。
+ * 一次最多一个 Attention 等待人:
+ * approval → dsh 沙箱在问「越出工作区的操作放不放行」:批准(授权延续并执行)/拒绝;
+ * question → 工人经 ask_user_question 提的结构化问题:回答后解除阻塞。
  */
 import { useState } from "react";
 import { Input, Popconfirm, Tabs, message } from "antd";
@@ -44,6 +44,8 @@ function AttentionCard({
   const isApproval = att.type === "approval";
   const isBudget = att.type === "budget";
   const isProposal = att.type === "proposal";
+  // 工人经 ask_user_question 给出的可选答案(点一下填进回答框;没有选项就是自由文本)
+  const options: string[] = att.payload.questions?.[0]?.options ?? [];
   return (
     <div className="at-panel at-panel-corners" style={{ padding: 16 }}>
       <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
@@ -112,9 +114,14 @@ function AttentionCard({
         <>
           <div style={{ fontSize: 14, marginBottom: 6 }}>
             Worker <b style={{ fontFamily: "var(--at-font-mono)" }}>{att.payload.worker}</b>{" "}
-            请求执行工具{" "}
+            请求执行越出工作区的操作{" "}
             <span className="at-tag" style={{ color: "var(--at-red)" }}>{att.payload.tool}</span>
           </div>
+          {att.payload.reason && (
+            <div style={{ fontSize: 12, color: "var(--at-text-faint)", marginBottom: 8 }}>
+              沙箱说明: {att.payload.reason}
+            </div>
+          )}
           <pre style={{ fontSize: 13, padding: 10, margin: "0 0 10px", background: "var(--at-bg-deep)",
             border: "1px solid var(--at-border)", whiteSpace: "pre-wrap", maxHeight: 180, overflow: "auto" }}>
             {JSON.stringify(att.payload.args || {}, null, 2)}
@@ -159,11 +166,28 @@ function AttentionCard({
               worker 拟回复: {att.payload.draft_reply}
             </div>
           )}
+          {options.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+              {options.map((opt) => {
+                const picked = answer.trim() === opt;
+                return (
+                  <button key={opt} type="button" onClick={() => setAnswer(opt)}
+                    style={picked ? {} : {
+                      background: "transparent", border: "1px solid var(--at-border)",
+                      color: "var(--at-text-dim)", padding: "2px 10px", fontSize: 12, cursor: "pointer",
+                    }}
+                    className={picked ? "at-btn-amber" : undefined}>
+                    {opt}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <div style={{ display: "flex", gap: 8 }}>
             <Input
               value={answer}
               onChange={(e) => setAnswer(e.target.value)}
-              placeholder="输入回答,解除 worker 阻塞"
+              placeholder={options.length ? "点选项,或输入自己的回答" : "输入回答,解除 worker 阻塞"}
               onPressEnter={() => answer.trim() && decide("answer", { answer })}
             />
             <button className="at-btn-amber" disabled={busy || !answer.trim()}

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
-from langchain_core.messages import AIMessage
-
+from agentteam.v2.domain.events import TicketStatus
 from agentteam.v2.domain.worker import WorkerDef
 from agentteam.v2.sources.poll import GitHubSource
 from agentteam.v2.sources.protocol import Trigger
-from tests.v2.conftest import FakeLLM, wait_ticket_terminal
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_sdk import FakeSDK
+from tests.v2.conftest import FakeJudge, wait_ticket_terminal
 
 
 def _issue(number, updated, title="issue", body="body"):
@@ -20,12 +21,13 @@ def _issue(number, updated, title="issue", body="body"):
 
 
 def test_dashboard_aggregation(make_v2):
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="done")])
-    v2 = make_v2({"qwen-max": llm})
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    v2 = make_v2(fake_dsh=fake)
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     resp = v2.scheduler.submit_request("x", worker_name="coder")
-    wait_ticket_terminal(v2, resp["ticket_id"])
+    t = wait_ticket_terminal(v2, resp["ticket_id"])
+    assert t.status == TicketStatus.DONE and t.result == "done"
     # dashboard 端点逻辑(直接调 route 函数级组件:此处对 repo 方法断言)
     by_status = v2.ticket_repo.count_by_status()
     assert by_status.get("done") == 1
@@ -38,7 +40,7 @@ def test_dashboard_endpoint(make_v2):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from agentteam.v2.api.router import build_v2_router
-    v2 = make_v2({"qwen-max": FakeLLM()})
+    v2 = make_v2(FakeJudge())
     app = FastAPI()
     app.include_router(build_v2_router(v2), prefix="/api")
     client = TestClient(app)
@@ -51,7 +53,7 @@ def test_dashboard_endpoint(make_v2):
 
 
 def test_github_poll_and_dedupe(make_v2):
-    v2 = make_v2({"qwen-max": FakeLLM()})
+    v2 = make_v2(FakeJudge())
     # fake github API
     issues = [
         _issue(1, "2026-11-13T10:00:00Z", "修复登录", "重现路径如下"),
@@ -84,17 +86,18 @@ def test_github_inbound_creates_ticket_via_auto(make_v2):
     """github poll → trigger → gate → eval(auto) → 立项(inferred)。"""
     from agentteam.v2.kernel.eval_engine import EvalDecision
     from agentteam.v2.kernel.router import RouterDecision
-    llm = FakeLLM()
+    llm = FakeJudge()
     llm.set_structured_responses([
         EvalDecision(accept=True, reason="ok"),
         RouterDecision(action="dispatch", worker="coder", goal="修登录"),
     ])
-    llm.set_invoke_responses([AIMessage(content="done")])
-    v2 = make_v2({"qwen-max": llm})
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    v2 = make_v2(llm, fake_dsh=fake)
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     v2.source_repo.create("gh", "webhook", {"mode": "auto"})
     thread = v2.thread_repo.get_or_create("gh", "acme/app#1")
-    trig = v2.thread_repo.append_trigger(
+    v2.thread_repo.append_trigger(
         thread["id"], "alice", "修复登录报错",
         raw={"external_id": "acme/app#1:issue:x"},
     )
@@ -105,5 +108,9 @@ def test_github_inbound_creates_ticket_via_auto(make_v2):
     result = v2.inbound_engine.handle("gh", trigger)
     assert result["decision"] == "accepted"
     t = wait_ticket_terminal(v2, result["ticket_id"])
+    assert t.status == TicketStatus.DONE
+    assert t.result == "done"
     assert t.mandate.basis == "inferred"
     assert t.mandate.submitted_by == "source:gh"
+    # 入站立项的工单绑定到 issue 线程:后续同线程事件可直接 fan-out 给它
+    assert result["ticket_id"] in v2.subscription_repo.tickets_for_thread(thread["id"])

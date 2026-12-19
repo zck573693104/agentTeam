@@ -205,6 +205,13 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
         "CREATE INDEX IF NOT EXISTS idx_org_nodes_parent ON org_nodes(parent_id, position)",
         "ALTER TABLE workers ADD COLUMN org_node_id TEXT",   # 工人挂载的组织节点(可空)
     ]),
+    # v5: 执行层换成 dsh —— max_iterations 的量纲从 ReAct 轮数变成 dsh 模型步,
+    # 旧默认(10)与旧预置(5~12)在新量纲下几步就触顶。一次性抬到新默认;
+    # 0(不限)与 >= 30 的显式取值不动,之后人工再调小也不会被重跑(版本号只走一次)。
+    (5, [
+        "UPDATE workers SET max_iterations = 100 "
+        "WHERE max_iterations > 0 AND max_iterations < 30",
+    ]),
 ]
 
 
@@ -224,7 +231,9 @@ def init_db(db_path: str) -> sqlite3.Connection:
         if version <= current:
             continue
         for ddl in ddls:
-            conn.execute(ddl)
+            cursor = conn.execute(ddl)
+            if cursor.rowcount > 0:  # 数据迁移:记下改了多少行(DDL 的 rowcount 是 -1)
+                logger.info("v2 db migration %d: %d row(s) affected", version, cursor.rowcount)
         conn.execute(f"PRAGMA user_version = {version}")
         conn.commit()
         logger.info("v2 db migrated to version %d (%s)", version, db_path)

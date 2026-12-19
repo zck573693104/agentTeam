@@ -21,10 +21,10 @@ from typing import Callable
 from pydantic import BaseModel, Field
 
 from agentteam.logging_config import get_logger
-from agentteam.models.provider import ModelProvider, ModelRef
 from agentteam.v2.domain import events as ev
 from agentteam.v2.domain.discipline import POSTMORTEM_PROMPT
 from agentteam.v2.domain.events import TicketStatus
+from agentteam.v2.kernel.dsh import Judge
 from agentteam.v2.kernel.memory import LessonDraft, MemoryStore
 from agentteam.v2.storage.attentions import AttentionRepo
 from agentteam.v2.storage.events import EventBus, EventRepo
@@ -75,8 +75,7 @@ class PostmortemEngine:
         self,
         *,
         memory_store: MemoryStore,
-        model_provider: ModelProvider,
-        aux_model: ModelRef,
+        judge: Judge,
         ticket_repo: TicketRepo,
         session_repo: SessionRepo,
         message_repo: MessageRepo,
@@ -88,10 +87,10 @@ class PostmortemEngine:
         memory_evict_days: int = 0,        # P5: 教训淘汰天数;0 = 关闭
         distiller=None,                    # P5: InboundDistiller | None
         workspace_sweeper: Callable[[], object] | None = None,  # P5: 工作区归档回调
+        judge_sweeper: Callable[[], object] | None = None,      # 过期研判 session 清理回调
     ) -> None:
         self.memory = memory_store
-        self._mp = model_provider
-        self._aux_model = aux_model
+        self._judge = judge
         self.tickets = ticket_repo
         self.sessions = session_repo
         self.messages = message_repo
@@ -103,6 +102,7 @@ class PostmortemEngine:
         self._memory_evict_days = memory_evict_days
         self._distiller = distiller
         self._workspace_sweeper = workspace_sweeper
+        self._judge_sweeper = judge_sweeper
 
     # —— 事件辅助(工单终态后追加,不换状态) ——
     def _emit(self, ticket_id: str, event_type: str, payload: dict,
@@ -167,6 +167,11 @@ class PostmortemEngine:
                 self._workspace_sweeper()
             except Exception:
                 logger.exception("workspace archive housekeeping failed")
+        if self._judge_sweeper is not None:
+            try:
+                self._judge_sweeper()
+            except Exception:
+                logger.exception("judge session sweep failed")
 
     def _run(self, ticket_id: str) -> None:
         ticket = self.tickets.get(ticket_id)
@@ -193,8 +198,9 @@ class PostmortemEngine:
             transcript=self._transcript_text(rows, self._max_transcript_chars),
             lesson_index=lesson_index,
         )
-        llm = self._mp.get_llm(self._aux_model)
-        result = llm.with_structured_output(PostmortemResult).invoke(prompt)
+        result = self._judge.structured(PostmortemResult, prompt)
+        if result is None:
+            raise RuntimeError("复盘研判失败(judge 不可用或输出不合 schema)")
         result = result if isinstance(result, PostmortemResult) else PostmortemResult(**result)
 
         # 教训入库:repo scope 仅在确有仓库时生效,否则一律 global

@@ -1,9 +1,12 @@
-"""P3 测试:gate 快筛 / Eval 三事实 / 观察模式 / webhook 接入 / SourceDaemon。"""
+"""P3 测试:gate 快筛 / Eval 三事实 / 观察模式 / webhook 接入 / SourceDaemon。
+
+Router / Eval 是辅助研判(FakeJudge 按序吐应答);立项后的工人执行走 dsh
+(FakeSDK 脚本化)。
+"""
 from __future__ import annotations
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
 
 from agentteam.v2.api.router import build_v2_router
 from agentteam.v2.domain.worker import WorkerDef
@@ -12,11 +15,13 @@ from agentteam.v2.kernel.gate import Gate
 from agentteam.v2.kernel.router import RouterDecision
 from agentteam.v2.sources.daemon import SourceDaemon
 from agentteam.v2.sources.protocol import Trigger
-from tests.v2.conftest import FakeLLM, wait_ticket_terminal
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_sdk import FakeSDK
+from tests.v2.conftest import FakeJudge, wait_ticket_terminal
 
 
-def _make_client(make_v2, llm_by_model=None):
-    v2 = make_v2(llm_by_model)
+def _make_client(make_v2, llm_by_model=None, fake_dsh=None):
+    v2 = make_v2(llm_by_model, fake_dsh=fake_dsh)
     app = FastAPI()
     app.include_router(build_v2_router(v2), prefix="/api/v2")
     return TestClient(app), v2
@@ -39,9 +44,9 @@ def test_gate_star_and_regex():
 
 def test_webhook_observe_flow(make_v2):
     """观察模式默认:过筛+过研判 → would_accept(只记录不立项)。"""
-    llm = FakeLLM()
+    llm = FakeJudge()
     llm.set_structured_responses([EvalDecision(accept=True, reason="三事实成立")])
-    client, v2 = _make_client(make_v2, {"qwen-max": llm})
+    client, v2 = _make_client(make_v2, llm)
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     client.post("/api/v2/sources", json={"name": "ops", "kind": "webhook",
                                          "config": {"mode": "observe"}})
@@ -60,10 +65,11 @@ def test_webhook_observe_flow(make_v2):
 
 def test_webhook_observe_confirm_promotes(make_v2):
     """人工确认转正:would_accept → 立项(inferred Mandate)。"""
-    llm = FakeLLM()
+    llm = FakeJudge()
     llm.set_structured_responses([EvalDecision(accept=True, reason="ok")])
-    llm.set_invoke_responses([AIMessage(content="done")])
-    client, v2 = _make_client(make_v2, {"qwen-max": llm})
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    client, v2 = _make_client(make_v2, llm, fake_dsh=fake)
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     client.post("/api/v2/sources", json={"name": "ops", "kind": "webhook",
                                          "config": {"mode": "observe"}})
@@ -76,6 +82,7 @@ def test_webhook_observe_confirm_promotes(make_v2):
     tid = confirm.json()["ticket_id"]
     t = wait_ticket_terminal(v2, tid)
     assert t.status.value == "done"
+    assert t.result == "done"                   # 工人在 dsh runtime 里跑完
     assert t.mandate.basis == "inferred"          # dsh: inferred 授权
     assert t.mandate.submitted_by == "source:ops"  # 身份分离:Source 独立身份
     # 转正后评价记录翻转为 accepted 且带 ticket
@@ -85,7 +92,7 @@ def test_webhook_observe_confirm_promotes(make_v2):
 
 def test_webhook_gate_rejected(make_v2):
     """gate 快筛拒绝:不进 LLM(无 structured 响应也安全)。"""
-    client, v2 = _make_client(make_v2, {"qwen-max": FakeLLM()})
+    client, v2 = _make_client(make_v2, FakeJudge())
     client.post("/api/v2/sources", json={"name": "ops", "kind": "webhook",
                                          "config": {"allowed_actors": ["alice"]}})
     resp = client.post("/api/v2/sources/ops/webhook", json={
@@ -98,9 +105,9 @@ def test_webhook_gate_rejected(make_v2):
 
 def test_webhook_three_facts_rejected(make_v2):
     """Eval 拿不准倾向不行动:三事实不成立 → rejected。"""
-    llm = FakeLLM()
+    llm = FakeJudge()
     llm.set_structured_responses([EvalDecision(accept=False, reason="纯咨询")])
-    client, _ = _make_client(make_v2, {"qwen-max": llm})
+    client, _ = _make_client(make_v2, llm)
     client.post("/api/v2/sources", json={"name": "ops", "kind": "webhook",
                                          "config": {"mode": "auto"}})
     resp = client.post("/api/v2/sources/ops/webhook", json={
@@ -112,13 +119,14 @@ def test_webhook_three_facts_rejected(make_v2):
 
 def test_webhook_auto_mode_creates_ticket(make_v2):
     """auto 模式:过筛 + 过研判 → 直接立项(仍 inferred)。"""
-    llm = FakeLLM()
+    llm = FakeJudge()
     llm.set_structured_responses([
         EvalDecision(accept=True, reason="ok"),
         RouterDecision(action="dispatch", worker="coder", goal="修登录"),
     ])
-    llm.set_invoke_responses([AIMessage(content="done")])
-    client, v2 = _make_client(make_v2, {"qwen-max": llm})
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    client, v2 = _make_client(make_v2, llm, fake_dsh=fake)
     v2.worker_repo.upsert(WorkerDef(name="coder"))
     client.post("/api/v2/sources", json={"name": "ops", "kind": "webhook",
                                          "config": {"mode": "auto"}})
@@ -129,13 +137,18 @@ def test_webhook_auto_mode_creates_ticket(make_v2):
     assert body["decision"] == "accepted"
     t = wait_ticket_terminal(v2, body["ticket_id"])
     assert t.status.value == "done"
+    assert t.result == "done"
     assert t.mandate.basis == "inferred"
+    # Router 定的派工目标作为任务文本进入 dsh 会话;工单绑定到入站线程(同线程事件可 fan-out)
+    session = v2.session_repo.list_for_ticket(t.id)[-1]
+    assert v2.message_repo.list_for_session(session["id"])[1]["content"] == "【工单任务】\n修登录"
+    assert body["ticket_id"] in v2.subscription_repo.tickets_for_thread(body["thread_id"])
 
 
 def test_webhook_secret_enforced(make_v2):
-    llm = FakeLLM()
+    llm = FakeJudge()
     llm.set_structured_responses([EvalDecision(accept=True, reason="ok")])
-    client, _ = _make_client(make_v2, {"qwen-max": llm})
+    client, _ = _make_client(make_v2, llm)
     client.post("/api/v2/sources", json={"name": "ops", "kind": "webhook",
                                          "secret": "s3cret", "config": {}})
     # 无秘钥 → 401
@@ -161,10 +174,9 @@ def test_source_crud(make_v2):
 
 def test_source_daemon_poll_loop(make_v2):
     """SourceDaemon:轮询源产出 Trigger → 入站管线(用 fake poll source 验证循环)。"""
-    llm = FakeLLM()
+    llm = FakeJudge()
     llm.set_structured_responses([EvalDecision(accept=False, reason="测试")])
-    v2 = make_v2({"qwen-max": llm})
-
+    make_v2(llm)
     handled: list[tuple[str, Trigger]] = []
 
     class FakePollSource:

@@ -1,17 +1,22 @@
-"""P4 学习闭环测试:终态复盘蒸馏 → 文件式记忆 → 注入 → 技能晋升(FakeLLM 全链路)。"""
+"""P4 学习闭环测试:终态复盘蒸馏 → 文件式记忆 → 注入 → 技能晋升(FakeSDK 工人执行 + FakeJudge 复盘)。
+
+工人执行走 dsh 假 SDK(tests/dsh/fake_sdk.py);复盘蒸馏走 Judge(FakeJudge 按序吐应答)。
+"""
 from __future__ import annotations
 
 import time
 from pathlib import Path
-
-from langchain_core.messages import AIMessage
 
 from agentteam.v2.domain import events as ev
 from agentteam.v2.domain.events import TicketStatus
 from agentteam.v2.domain.worker import WorkerDef
 from agentteam.v2.kernel.memory import LessonDraft, MemoryStore
 from agentteam.v2.kernel.postmortem import LessonItem, PostmortemResult, SkillProposal
-from tests.v2.conftest import FakeLLM, wait_ticket_terminal
+from agentteam.v2.kernel.skills import parse_frontmatter
+from tests.dsh import fake_sdk as fk
+from tests.dsh.fake_judge import FakeJudge
+from tests.dsh.fake_sdk import FakeSDK
+from tests.v2.conftest import wait_ticket_terminal
 
 
 def _add_worker(v2, name="coder", **kw):
@@ -19,36 +24,57 @@ def _add_worker(v2, name="coder", **kw):
     return name
 
 
-def _wait_for_event(v2, ticket_id: str, event_type: str, timeout: float = 5.0) -> dict:
-    """轮询事件流直到出现指定事件(复盘在独立线程池,需等待)。"""
+def _wait_until(cond, what: str, timeout: float = 5.0) -> None:
+    """轮询直到条件成立(复盘在独立线程池,需等待)。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        for e in v2.event_repo.list_after(ticket_id):
-            if e["type"] == event_type:
-                return e
+        if cond():
+            return
         time.sleep(0.05)
-    raise TimeoutError(f"{event_type} not seen for ticket {ticket_id}")
+    raise TimeoutError(f"{what} not seen in {timeout}s")
 
 
-# 一次「工具调用 + 收尾」的会话(5 条消息 > _MIN_MESSAGES,确保触发复盘)
-_TOOL_THEN_DONE = [
-    AIMessage(content="", tool_calls=[{
-        "name": "write_file", "args": {"path": "a.txt", "content": "x"}, "id": "c1",
-    }]),
-    AIMessage(content="done"),
-]
+def _wait_for_event(v2, ticket_id: str, event_type: str, timeout: float = 5.0) -> dict:
+    """轮询事件流直到出现指定事件(复盘在独立线程池,需等待)。"""
+    _wait_until(
+        lambda: any(e["type"] == event_type for e in v2.event_repo.list_after(ticket_id)),
+        f"{event_type} for ticket {ticket_id}", timeout,
+    )
+    return next(e for e in v2.event_repo.list_after(ticket_id) if e["type"] == event_type)
+
+
+def _tool_then_done(text: str = "done") -> tuple:
+    """一次「工具调用 + 收尾」的脚本:投影出 5 行 transcript(> _MIN_MESSAGES),确保触发复盘。"""
+    return (fk.use("write", {"path": "a.txt", "content": "x"}, result="Wrote a.txt"),
+            fk.say(text))
+
+
+def _spy_postmortem(v2) -> list[str]:
+    """给 postmortem.run 记一笔调用:「复盘没发生」要等它真正跑过这一单才算数,不靠 sleep 蒙窗口。"""
+    seen: list[str] = []
+    original = v2.postmortem.run
+
+    def run(ticket_id: str) -> None:
+        try:
+            original(ticket_id)
+        finally:
+            seen.append(ticket_id)
+
+    v2.postmortem.run = run
+    return seen
 
 
 def test_done_ticket_distills_lesson(make_v2, tmp_path: Path):
     mem = tmp_path / "memory"
-    llm = FakeLLM()
-    llm.set_invoke_responses(list(_TOOL_THEN_DONE))
+    llm = FakeJudge()
     llm.set_structured_responses([PostmortemResult(
         outcome_summary="完成",
         lessons=[LessonItem(condition="写文件前先确认目录存在", lesson="先 list_dir 再 write_file",
                             scope="global")],
     )])
-    v2 = make_v2({"qwen-max": llm}, memory_dir=mem)
+    fake = FakeSDK()
+    fake.set_script(*_tool_then_done())
+    v2 = make_v2(llm, memory_dir=mem, fake_dsh=fake)
     _add_worker(v2)
     resp = v2.scheduler.submit_request("写 a.txt", worker_name="coder")
     assert wait_ticket_terminal(v2, resp["ticket_id"]).status == TicketStatus.DONE
@@ -67,14 +93,16 @@ def test_postmortem_dedup_merges_identical_lesson(make_v2, tmp_path: Path):
     mem = tmp_path / "memory"
     same = LessonItem(condition="运行测试前先清理产物目录", lesson="先清 dist 再构建",
                       scope="global")
-    llm = FakeLLM()
-    llm.set_invoke_responses(list(_TOOL_THEN_DONE) + list(_TOOL_THEN_DONE))
+    llm = FakeJudge()
     llm.set_structured_responses([
         PostmortemResult(lessons=[same]), PostmortemResult(lessons=[same]),
     ])
-    v2 = make_v2({"qwen-max": llm}, memory_dir=mem)
+    fake = FakeSDK()
+    fake.set_script(*_tool_then_done())
+    fake.add_script(*_tool_then_done())
+    v2 = make_v2(llm, memory_dir=mem, fake_dsh=fake)
     _add_worker(v2)
-    # 顺序提交(共享 FakeLLM 队列,并发会交错消费响应;复盘等待保证确定性)
+    # 顺序提交(共享 FakeJudge 队列,并发会交错消费响应;复盘等待保证确定性)
     ids = []
     for _ in range(2):
         tid = v2.scheduler.submit_request("x", worker_name="coder")["ticket_id"]
@@ -87,20 +115,21 @@ def test_postmortem_dedup_merges_identical_lesson(make_v2, tmp_path: Path):
 
 def test_failed_ticket_also_distills(make_v2, tmp_path: Path):
     mem = tmp_path / "memory"
-    llm = FakeLLM()
-    # max_iterations=1 且首轮就要调用未知工具 → 迭代耗尽 FAILED
-    llm.set_invoke_responses([
-        AIMessage(content="", tool_calls=[{"name": "nope", "args": {}, "id": "c1"}]),
-    ])
+    llm = FakeJudge()
     llm.set_structured_responses([PostmortemResult(
         outcome_summary="失败",
-        lessons=[LessonItem(condition="工具名拼错时", lesson="先查工具注册表再调用",
+        lessons=[LessonItem(condition="步数快用完时", lesson="先规划再动手,一步到位少试错",
                             scope="global")],
     )])
-    v2 = make_v2({"qwen-max": llm}, memory_dir=mem)
+    # max_iterations=1 且脚本要连调两次工具 → 第 2 步一开工就迭代耗尽 FAILED
+    fake = FakeSDK()
+    fake.set_script(fk.use("read", {"path": "a.py"}), fk.use("read", {"path": "b.py"}),
+                    fk.say("never"))
+    v2 = make_v2(llm, memory_dir=mem, fake_dsh=fake)
     _add_worker(v2, max_iterations=1)
     resp = v2.scheduler.submit_request("x", worker_name="coder")
-    assert wait_ticket_terminal(v2, resp["ticket_id"]).status == TicketStatus.FAILED
+    t = wait_ticket_terminal(v2, resp["ticket_id"])
+    assert t.status == TicketStatus.FAILED and "迭代耗尽" in t.result
     _wait_for_event(v2, resp["ticket_id"], ev.POSTMORTEM_COMPLETED)
     assert len(list((mem / "lessons").glob("les_*.md"))) == 1
 
@@ -108,15 +137,18 @@ def test_failed_ticket_also_distills(make_v2, tmp_path: Path):
 def test_trivial_session_skips_postmortem(make_v2, tmp_path: Path):
     """直答会话(system+user+终答 = 3 行)不值得蒸馏 → 无 postmortem 事件。"""
     mem = tmp_path / "memory"
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="done")])
-    v2 = make_v2({"qwen-max": llm}, memory_dir=mem)
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    v2 = make_v2(memory_dir=mem, fake_dsh=fake)
     _add_worker(v2)
+    seen = _spy_postmortem(v2)
     resp = v2.scheduler.submit_request("x", worker_name="coder")
-    wait_ticket_terminal(v2, resp["ticket_id"])
-    time.sleep(0.5)  # 给误触发的复盘留暴露窗口
-    types = [e["type"] for e in v2.event_repo.list_after(resp["ticket_id"])]
-    assert ev.POSTMORTEM_COMPLETED not in types
+    tid = resp["ticket_id"]
+    wait_ticket_terminal(v2, tid)
+    # 等异步复盘真正跑过这一单,再看它确实什么都没留下
+    _wait_until(lambda: tid in seen, f"postmortem run for {tid}")
+    types = [e["type"] for e in v2.event_repo.list_after(tid)]
+    assert ev.POSTMORTEM_COMPLETED not in types and ev.POSTMORTEM_FAILED not in types
     assert not list((mem / "lessons").glob("les_*.md"))
 
 
@@ -125,14 +157,21 @@ def test_memory_injected_into_worker_prompt(make_v2, tmp_path: Path):
     MemoryStore(mem).add_lessons(None, [
         LessonDraft(condition="在该仓库跑测试要加 -x", lesson="pytest -x 防止超时"),
     ])
-    llm = FakeLLM()
-    llm.set_invoke_responses([AIMessage(content="done")])
-    v2 = make_v2({"qwen-max": llm}, memory_dir=mem)
+    fake = FakeSDK()
+    fake.set_script(fk.say("done"))
+    v2 = make_v2(memory_dir=mem, fake_dsh=fake)
     _add_worker(v2)
     resp = v2.scheduler.submit_request("跑一下测试", worker_name="coder")
-    wait_ticket_terminal(v2, resp["ticket_id"])
-    system = llm.invoked_messages[0][0].content
+    tid = resp["ticket_id"]
+    wait_ticket_terminal(v2, tid)
+    # 角色卡 = dsh system-prompt.personaPrefix:transcript 的 system 行是它的投影
+    msgs = v2.message_repo.list_for_session(v2.session_repo.list_for_ticket(tid)[0]["id"])
+    system = msgs[0]["content"]
+    assert msgs[0]["role"] == "system"
     assert "【历史教训】" in system and "pytest -x" in system
+    # 同一份角色卡写进该工单的 dsh 启动补丁(真正注入模型的位置)
+    patch = (tmp_path / "dsh_home" / "patches" / f"{tid}.cordis.yml").read_text(encoding="utf-8")
+    assert "【历史教训】" in patch and "pytest -x" in patch
     # 命中即计数(record_use)
     lesson_file = next((mem / "lessons").glob("les_*.md"))
     assert "use_count: 1" in lesson_file.read_text(encoding="utf-8")
@@ -140,10 +179,7 @@ def test_memory_injected_into_worker_prompt(make_v2, tmp_path: Path):
 
 def test_skill_proposal_promote_and_reject(make_v2, tmp_path: Path):
     mem = tmp_path / "memory"
-    skills = tmp_path / "skills"
-    skills.mkdir()
-    llm = FakeLLM()
-    llm.set_invoke_responses(list(_TOOL_THEN_DONE) + list(_TOOL_THEN_DONE))
+    llm = FakeJudge()
     llm.set_structured_responses([
         PostmortemResult(outcome_summary="ok", skill_proposal=SkillProposal(
             name="Deploy Check!", content="# deploy check\n1. 先跑测试\n2. 再发布",
@@ -151,9 +187,12 @@ def test_skill_proposal_promote_and_reject(make_v2, tmp_path: Path):
         PostmortemResult(outcome_summary="ok", skill_proposal=SkillProposal(
             name="another one", content="# another\n流程 B", summary="另一流程")),
     ])
-    v2 = make_v2({"qwen-max": llm}, memory_dir=mem, skills_dir=skills)
+    fake = FakeSDK()
+    fake.set_script(*_tool_then_done())
+    fake.add_script(*_tool_then_done())
+    v2 = make_v2(llm, memory_dir=mem, fake_dsh=fake)
     _add_worker(v2)
-    # 顺序提交(原因同上:共享 FakeLLM 队列需确定性消费)
+    # 顺序提交(原因同上:共享 FakeJudge 队列需确定性消费)
     ids = []
     for _ in range(2):
         tid = v2.scheduler.submit_request("x", worker_name="coder")["ticket_id"]
@@ -167,12 +206,18 @@ def test_skill_proposal_promote_and_reject(make_v2, tmp_path: Path):
     status_before = v2.ticket_repo.get(ids[0]).status
     v2.scheduler.resume_attention(proposals[0]["id"], decision="approve", decided_by="test")
     assert v2.ticket_repo.get(ids[0]).status == status_before
-    # 批准 → 文件落盘(名字收敛) + 技能库热加载
-    assert (skills / "deploy-check.md").exists()
+    # 批准 → 写进技能库(dsh 的技能根目录;名字收敛,带 frontmatter)
+    library = v2.skill_loader.skills_dir
+    assert library == tmp_path / "dsh_home" / "skills"
+    promoted = library / "deploy-check.md"
+    assert promoted.exists()
     assert "deploy-check" in v2.skill_loader.list_available()
+    meta, body = parse_frontmatter(promoted.read_text(encoding="utf-8"))
+    assert meta["name"] == "deploy-check" and meta["description"] == "部署前自检流程"
+    assert body.startswith("# deploy check")
     # 拒绝 → 不落盘
     v2.scheduler.resume_attention(proposals[1]["id"], decision="reject", decided_by="test")
-    assert not (skills / "another-one.md").exists()
+    assert not (library / "another-one.md").exists()
     decided = {a["id"]: a["decision"] for a in v2.attention_repo.list_by_status("decided")}
     assert decided[proposals[0]["id"]] == "approve"
     assert decided[proposals[1]["id"]] == "reject"
@@ -181,9 +226,10 @@ def test_skill_proposal_promote_and_reject(make_v2, tmp_path: Path):
 def test_postmortem_llm_failure_isolated(make_v2, tmp_path: Path):
     """复盘 LLM 失败 → postmortem_failed 事件;工单状态与记忆库零污染。"""
     mem = tmp_path / "memory"
-    llm = FakeLLM()
-    llm.set_invoke_responses(list(_TOOL_THEN_DONE))  # structured 队列空 → invoke 抛 IndexError
-    v2 = make_v2({"qwen-max": llm}, memory_dir=mem)
+    llm = FakeJudge()  # 队列空 → structured 抛 IndexError
+    fake = FakeSDK()
+    fake.set_script(*_tool_then_done())
+    v2 = make_v2(llm, memory_dir=mem, fake_dsh=fake)
     _add_worker(v2)
     resp = v2.scheduler.submit_request("x", worker_name="coder")
     assert wait_ticket_terminal(v2, resp["ticket_id"]).status == TicketStatus.DONE
@@ -211,17 +257,17 @@ def test_recall_prefers_repo_scope_and_no_hit_is_empty(tmp_path: Path):
 
 
 def test_aux_model_used_for_postmortem(make_v2, tmp_path: Path):
-    """复盘蒸馏走轻量辅助模型(README「轻量模型」设计意图兑现);主模型不被征用。"""
+    """复盘蒸馏走轻量辅助模型的研判进程(README「轻量模型」设计意图兑现);主模型不被征用。"""
     mem = tmp_path / "memory"
-    main, aux = FakeLLM(), FakeLLM()
-    main.set_invoke_responses(list(_TOOL_THEN_DONE))
+    main, aux = FakeJudge(), FakeJudge()
     aux.set_structured_responses([PostmortemResult(
         lessons=[LessonItem(condition="c", lesson="l", scope="global")])])
-    v2 = make_v2({"qwen-max": main, "qwen-turbo": aux}, memory_dir=mem,
-                 aux_model_name="qwen-turbo")
+    fake = FakeSDK()
+    fake.set_script(*_tool_then_done())
+    v2 = make_v2(main, aux_judge=aux, memory_dir=mem, fake_dsh=fake)
     _add_worker(v2)
     resp = v2.scheduler.submit_request("x", worker_name="coder")  # 显式派工 → 不经 Router
     wait_ticket_terminal(v2, resp["ticket_id"])
     _wait_for_event(v2, resp["ticket_id"], ev.POSTMORTEM_COMPLETED)
-    assert len(aux.invoked_structured) == 1
-    assert main.invoked_structured == []
+    assert len(aux.calls) == 1
+    assert main.calls == []  # 工人在 dsh 上执行,主模型的研判一次都没被调用

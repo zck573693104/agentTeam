@@ -6,10 +6,14 @@ import { api } from "./client";
 export interface V2Worker {
   name: string;
   system_prompt: string;
+  /** dsh 模型路由:{ provider, model, reasoning_effort?, max_tokens? };null = 部署默认 */
   model: Record<string, any> | null;
+  /** 遗留字段:自维护执行层的工具白名单,现已不生效 */
   tools: string[];
   skills: string[];
+  /** 人工审批开关:空 = 越出工作区的操作自动拒绝;非空 = 越界转人工 */
   approval_targets: string[];
+  /** 步数上限(一个模型步 = 一步);0 = 不限 */
   max_iterations: number;
   enabled: boolean;
   org_node_id?: string | null;
@@ -100,6 +104,10 @@ export interface V2Attention {
     skill_name?: string;
     content?: string;
     summary?: string;
+    /** 审批:dsh 沙箱给出的越界原因 */
+    reason?: string | null;
+    /** 提问:工人经 ask_user_question 给出的结构化问题(含选项) */
+    questions?: { id: string; question: string; header?: string; options?: string[] }[];
   };
   status: "pending" | "decided";
   decision: string | null;

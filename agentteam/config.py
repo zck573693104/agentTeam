@@ -5,8 +5,9 @@
 - AGENTTEAM_LOG_LEVEL / AGENTTEAM_LOG_FORMAT
 - AGENTTEAM_EVENT_QUEUE_SIZE: EventBus 每订阅者队列上限
 - AGENTTEAM_V2_MAX_SESSION_WORKERS: 同时执行的 Ticket 数上限
-- AGENTTEAM_V2_DEFAULT_PROVIDER / AGENTTEAM_V2_DEFAULT_MODEL: 默认模型
+- AGENTTEAM_V2_DEFAULT_PROVIDER / AGENTTEAM_V2_DEFAULT_MODEL: 工人与研判默认的 dsh 模型路由
 - AGENTTEAM_V2_WORKSPACE_ROOT: 工单工作区根目录(空 = db 同目录 workspaces/)
+- AGENTTEAM_DSH_*: dsh 执行层(主目录 / profile / 沙箱预设 / shell / 研判)
 - AGENTTEAM_V2_SOURCE_POLL_INTERVAL: SourceDaemon 轮询间隔秒
 - AGENTTEAM_NOTIFY_*: IM 出站 webhook(outbox 先存后发)
 """
@@ -48,11 +49,11 @@ class Settings(BaseSettings):
         description="worker session 线程池大小(同时执行的 Ticket 数上限)",
     )
     v2_default_provider: str = Field(
-        default="qwen",
-        description="默认模型 provider(Router 与未指定模型的 worker 使用)",
+        default="deepseek-official",
+        description="默认模型的 dsh provider(Router 与未指定模型的 worker 使用)",
     )
     v2_default_model: str = Field(
-        default="qwen-max",
+        default="deepseek-v4-flash",
         description="默认模型名",
     )
     v2_workspace_root: str = Field(
@@ -64,6 +65,52 @@ class Settings(BaseSettings):
         description="SourceDaemon 轮询间隔(秒)",
     )
 
+    # 执行层:DeepSeek Harness(dsh)—— 每张工单一个 runtime 进程
+    dsh_home: str = Field(
+        default="",
+        description="dsh 运行时主目录(profile/技能/会话存储);空 = db 同目录下的 dsh_home/",
+    )
+    dsh_profile: str = Field(
+        default="sdk",
+        description="工单 runtime 的 dsh profile:sdk = 完整工具集;sdk-minimal = 精简",
+    )
+    dsh_permission_mode: str = Field(
+        default="workspace-write",
+        description="dsh 沙箱预设:read-only / workspace-write / danger-full-access",
+    )
+    dsh_shell: str = Field(
+        default="auto",
+        description="工单的 shell 工具:auto(Windows 上没装 pwsh 则切回 Git Bash)/ bash / pwsh",
+    )
+    dsh_git_bash_dir: str = Field(
+        default="",
+        description="Git Bash 的 bin 目录(自动探测不到时手工指定)",
+    )
+    dsh_request_timeout_seconds: float = Field(
+        default=0, ge=0,
+        description="单次 dsh 请求等待上限(秒);0 = 不限(由步数/预算闸门兜底)",
+    )
+    dsh_initialize_timeout_seconds: float = Field(
+        default=60, gt=0,
+        description="dsh runtime 启动握手超时(秒)",
+    )
+    dsh_judge_profile: str = Field(
+        default="sdk-minimal",
+        description="研判 runtime(Router/Eval/蒸馏/复盘)的 dsh profile,补丁再关掉全部工具",
+    )
+    dsh_judge_reasoning_effort: str = Field(
+        default="low",
+        description="研判的推理强度(off/low/high/max);空 = 适配器默认(实测为 high)",
+    )
+    dsh_judge_max_tokens: int = Field(
+        default=0, ge=0,
+        description="研判单次输出上限(token);0 = 适配器默认",
+    )
+    dsh_judge_session_retention_days: int = Field(
+        default=7, ge=0,
+        description="研判 session 落盘保留天数(复盘 housekeeping 清理);0 = 不清理",
+    )
+
     # P4 学习闭环(复盘蒸馏 + 文件式记忆 + 技能晋升)
     v2_memory_dir: str = Field(
         default="",
@@ -71,11 +118,11 @@ class Settings(BaseSettings):
     )
     v2_aux_provider: str = Field(
         default="",
-        description="轻量辅助模型 provider(Eval 研判/复盘蒸馏);空 = 回落默认模型",
+        description="研判(Eval 研判/复盘蒸馏)的轻量模型 provider;空 = 同默认模型",
     )
     v2_aux_model: str = Field(
         default="",
-        description="轻量辅助模型名;空 = 回落默认模型",
+        description="研判的轻量模型名;空 = 同默认模型",
     )
     v2_postmortem_enabled: bool = Field(
         default=True,

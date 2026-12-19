@@ -236,7 +236,11 @@ class MessageRepo(BaseSqliteRepo):
         return cur.lastrowid  # type: ignore[return-value]
 
     def list_for_session(self, session_id: str) -> list[dict]:
-        """重载 transcript(排除已压缩行;summary 行保留)。"""
+        """transcript 全文。
+
+        上下文压缩由 dsh 在它自己的会话里做,这里的投影不删行;compacted 列只对
+        旧执行层留下的数据有意义(那些被压掉的行照旧不展示)。
+        """
         rows = self._fetchall(
             "SELECT * FROM messages WHERE session_id = ? AND compacted = 0 ORDER BY id ASC",
             (session_id,),
@@ -247,32 +251,3 @@ class MessageRepo(BaseSqliteRepo):
             d["tool_calls"] = json.loads(d.pop("tool_calls_json")) if d["tool_calls_json"] else None
             out.append(d)
         return out
-
-    def compact(self, session_id: str, keep_last: int, summary: str) -> bool:
-        """A3 chain-of-recall:旧轮次标记压缩,插入摘要行(位置在保留段之前)。
-
-        - 摘要行 role=system,内容含任务目标/已完成步骤/关键工件/重要决定
-        - 最后 keep_last 条非 system 消息原样保留(完整近期上下文)
-        - 重载时 compacted=1 的行被排除 → 上下文=摘要+近期原文
-        返回是否发生了压缩。
-        """
-        rows = self._fetchall(
-            "SELECT id, role FROM messages WHERE session_id = ? AND compacted = 0 "
-            "AND role != 'system' ORDER BY id ASC",
-            (session_id,),
-        )
-        if len(rows) <= keep_last:
-            return False
-        old_ids = [r["id"] for r in rows[:-keep_last]]
-        marker = "【历史压缩 chain-of-recall】\n" + summary
-        self._execute(
-            "INSERT INTO messages (session_id, role, content, created_at) VALUES (?,?,?,?)",
-            (session_id, "system", marker, _now()),
-        )
-        # 摘要行 id 在保留段之后;重载时由 session._reload_messages 把摘要行
-        # 排到原 system 之后(旧行已 compacted=1 被排除)
-        self._execute(
-            f"UPDATE messages SET compacted = 1 WHERE id IN ({','.join('?' * len(old_ids))})",
-            tuple(old_ids),
-        )
-        return True

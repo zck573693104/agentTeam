@@ -19,19 +19,20 @@ ENV PYTHONUNBUFFERED=1 \
 RUN useradd -m -u 10001 agentteam
 WORKDIR /app
 
-# 只拷运行所需：agentteam（含 presets）与 examples 都是 setuptools 打包项，
-# skills/ 是 SP7 技能目录，运行时以只读方式挂载即可。
+# 只拷运行所需：agentteam（含 presets）是 setuptools 打包项。
+# skills/ 是随包技能：首次启动补进技能库 <DSH_HOME>/skills（数据卷里，只补缺不覆盖）。
 COPY pyproject.toml README.md ./
 COPY agentteam ./agentteam
-COPY examples ./examples
 COPY skills ./skills
 RUN pip install .
 
 RUN mkdir -p /app/data && chown -R 10001:10001 /app
 USER agentteam
 
-# create_app 的默认 SQLite 路径是相对 CWD 的 data/agentteam.db，故卷挂 /app/data。
-ENV AGENTTEAM_SKILLS_DIR=/app/skills
+# create_app 的默认 SQLite 路径是相对 CWD 的 data/agentteam.db，故卷挂 /app/data；
+# dsh 主目录（技能库 / 会话 / 补丁）默认也在 data/ 下，一并落卷。
+# 镜像内没有 PowerShell 7：dsh 的 shell 工具走 bash。
+ENV AGENTTEAM_SKILLS_DIR=/app/skills \n    AGENTTEAM_DSH_SHELL=bash
 
 EXPOSE 8000
 VOLUME ["/app/data"]

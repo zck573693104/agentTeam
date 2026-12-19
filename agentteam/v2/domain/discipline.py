@@ -3,11 +3,9 @@
 dsh 红线(spec §2):
 1. Worker 永不直接对人;对外出口唯一(Router 汇总)
 2. Router 不做技术决策:plan = 目标 + 验收标准,批注 ≤30 词
-3. Worker 消息默认一句话,一次最多一个结构化问题(QUESTION)
+3. Worker 消息默认一句话,一次最多一个结构化问题(经 ask_user_question 工具)
 """
 from __future__ import annotations
-
-_QUESTION_PREFIXES = ("QUESTION:", "问题：")
 
 ROUTER_DISCIPLINE = """【分派纪律】你是前台协调者(Router),不是执行者:
 - 只输出「目标 + 背景 + 验收标准」,禁止输出实现方案、技术选型、文件路径清单;
@@ -19,7 +17,8 @@ WORKER_DISCIPLINE = """【汇报纪律】
 - 默默交付,回复默认一句话,不超过 100 词;
 - 每轮最多提一个结构化问题,且必须是「必须人拍板」的问题(设计分歧/权限卡死/需求歧义无法自查);
 - 琐碎问题自己解决,不要升级给人;
-- 需要提问时,在回复末尾单独一行: QUESTION: <问题>
+- 需要提问时调用 ask_user_question 工具:一次只问一个,给出 2-4 个可选答案;不要用文字反问;
+- 只在工单工作区内操作;越出工作区的操作会被沙箱拦截,需要人批准才能放行;
 - 你不能直接与人对话,你的汇报只进入工单轨迹。"""
 
 
@@ -41,16 +40,3 @@ POSTMORTEM_PROMPT = """【复盘纪律】你是工单终态后的复盘蒸馏角
 现有教训账本(L0,判重用,格式: - <id> 摘要):
 {lesson_index}
 """
-
-
-def extract_question(text: str) -> str | None:
-    """提取 worker 回复中的 QUESTION 标记(一次最多一个;无标记返回 None)。"""
-    if not text:
-        return None
-    for line in text.splitlines():
-        stripped = line.strip()
-        for prefix in _QUESTION_PREFIXES:
-            if stripped.startswith(prefix):
-                question = stripped[len(prefix):].strip()
-                return question or None
-    return None

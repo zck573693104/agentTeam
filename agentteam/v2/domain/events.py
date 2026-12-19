@@ -15,6 +15,7 @@ from enum import Enum
 # 直通:     follow_up_delivered(P2)
 # 入站:     trigger_received / gate_passed / gate_rejected / eval_decided(P3)
 # 学习:     postmortem_completed / postmortem_failed / skill_proposed / skill_promoted(P4)
+# dsh 侧:   approval_decided / subagent_started / subagent_finished(执行层复用 dsh 后的可观测面)
 TICKET_CREATED = "ticket_created"
 TICKET_DISPATCHED = "ticket_dispatched"
 TICKET_STATUS_CHANGED = "ticket_status_changed"
@@ -36,6 +37,9 @@ POSTMORTEM_COMPLETED = "postmortem_completed"
 POSTMORTEM_FAILED = "postmortem_failed"
 SKILL_PROPOSED = "skill_proposed"
 SKILL_PROMOTED = "skill_promoted"
+APPROVAL_DECIDED = "approval_decided"
+SUBAGENT_STARTED = "subagent_started"
+SUBAGENT_FINISHED = "subagent_finished"
 
 EVENTS: tuple[str, ...] = (
     TICKET_CREATED, TICKET_DISPATCHED, TICKET_STATUS_CHANGED, TICKET_CANCELLED,
@@ -45,6 +49,7 @@ EVENTS: tuple[str, ...] = (
     FOLLOW_UP_DELIVERED,
     TRIGGER_RECEIVED, GATE_PASSED, GATE_REJECTED, EVAL_DECIDED,
     POSTMORTEM_COMPLETED, POSTMORTEM_FAILED, SKILL_PROPOSED, SKILL_PROMOTED,
+    APPROVAL_DECIDED, SUBAGENT_STARTED, SUBAGENT_FINISHED,
 )
 
 

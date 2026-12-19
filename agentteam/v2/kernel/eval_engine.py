@@ -9,12 +9,12 @@ from typing import Callable
 
 from pydantic import BaseModel, Field
 
-from agentteam.models.provider import ModelProvider, ModelRef
+from agentteam.v2.kernel.dsh import Judge
 from agentteam.v2.kernel.gate import Gate
 
 
 class EvalDecision(BaseModel):
-    """三事实研判结果(轻量模型)。"""
+    """三事实研判结果(轻量研判)。"""
 
     accept: bool = Field(description="三事实是否全部成立")
     reason: str = Field(default="", description="一句话研判理由")
@@ -35,29 +35,26 @@ EVAL_PROMPT_TEMPLATE = """你是入站事件的研判助手。判断以下入站
 
 class EvalEngine:
     def __init__(
-        self, model_provider: ModelProvider, default_model: ModelRef,
-        rules_provider: Callable[[], list[str]] | None = None,
+        self, judge: Judge, rules_provider: Callable[[], list[str]] | None = None,
     ) -> None:
-        self._mp = model_provider
-        self._model = default_model
+        self._judge = judge
         self._rules_provider = rules_provider  # P5 校准规则源(InboundDistiller);None = 无
 
     def evaluate(self, text: str) -> EvalDecision:
-        llm = self._mp.get_llm(self._model)
+        rules_block = ""
+        if self._rules_provider is not None:
+            lines = self._rules_provider()
+            if lines:
+                rules_block = "【历史校准规则】(人工确认样本蒸馏,满足任一条倾向 accept=true)\n" \
+                    + "\n".join(f"- {ln}" for ln in lines) + "\n"
         try:
-            rules_block = ""
-            if self._rules_provider is not None:
-                lines = self._rules_provider()
-                if lines:
-                    rules_block = "【历史校准规则】(人工确认样本蒸馏,满足任一条倾向 accept=true)\n" \
-                        + "\n".join(f"- {ln}" for ln in lines) + "\n"
-            decision = llm.with_structured_output(EvalDecision).invoke(
-                EVAL_PROMPT_TEMPLATE.format(text=text[:2000], rules_block=rules_block),
-            )
-            return decision
-        except Exception:
-            # LLM 不可用:拿不准倾向不行动
-            return EvalDecision(accept=False, reason="eval llm unavailable")
+            decision = self._judge.structured(
+                EvalDecision, EVAL_PROMPT_TEMPLATE.format(text=text[:2000], rules_block=rules_block))
+        except Exception:  # noqa: BLE001 — 研判不可用:拿不准倾向不行动
+            decision = None
+        if decision is None:
+            return EvalDecision(accept=False, reason="eval judge unavailable")
+        return decision
 
     @staticmethod
     def gate_from_source_config(config: dict) -> Gate:

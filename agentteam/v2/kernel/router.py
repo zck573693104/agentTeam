@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from pydantic import BaseModel, Field
 
 from agentteam.logging_config import get_logger
-from agentteam.models.provider import ModelProvider, ModelRef
 from agentteam.v2.domain.discipline import ROUTER_DISCIPLINE
 from agentteam.v2.domain.worker import WorkerDef
+from agentteam.v2.kernel.dsh import Judge
 
 logger = get_logger("v2.kernel.router")
 
@@ -23,7 +23,7 @@ _NOTE_MAX_CHARS = 120  # 批注运行时上限(discipline「≤30 词」的硬�
 
 
 class RouterDecision(BaseModel):
-    """Router 结构化决策(with_structured_output schema)。"""
+    """Router 结构化决策(研判的输出靶子)。"""
 
     action: str = Field(description="dispatch(派工) 或 reply(直接答复)")
     worker: str | None = Field(default=None, description="dispatch 时的目标 worker 名")
@@ -47,13 +47,11 @@ class DispatchDecision:
 class Router:
     def __init__(
         self,
-        model_provider: ModelProvider,
-        default_model: ModelRef,
+        judge: Judge,
         memory_store=None,          # MemoryStore | None(P4:L0 教训摘要注入;None = 停用)
         org_digest_fn=None,         # Callable[[], str] | None(P6:组织架构摘要;None = 不注入)
     ) -> None:
-        self._mp = model_provider
-        self._default_model = default_model
+        self._judge = judge
         self._memory_store = memory_store
         self._org_digest_fn = org_digest_fn
 
@@ -109,10 +107,9 @@ class Router:
             "请决定:派工(dispatch)还是直接答复(reply)。"
         )
         try:
-            llm = self._mp.get_llm(self._default_model)
-            decision = llm.with_structured_output(RouterDecision).invoke(prompt)
-        except Exception as exc:
-            logger.warning("router llm failed (%s), fallback to default worker", exc)
+            decision = self._judge.structured(RouterDecision, prompt)
+        except Exception as exc:  # noqa: BLE001 — 研判挂了就兜底,派工入口不能因此失败
+            logger.warning("router judge failed (%s), fallback to default worker", exc)
             decision = None
 
         if decision is not None and getattr(decision, "action", None) == "dispatch" \
